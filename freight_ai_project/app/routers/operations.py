@@ -65,7 +65,7 @@ class AgencySetupRequest(BaseModel):
 class AgencyUserCreate(BaseModel):
     email: str
     name: str
-    role: str = Field(pattern="^(ADMIN|BROKER|VIEWER)$")
+    role: str = Field(pattern="^(ADMIN|BROKER|VIEWER|DRIVER)$")
 
 
 class RetentionUpdate(BaseModel):

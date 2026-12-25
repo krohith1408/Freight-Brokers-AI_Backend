@@ -4,6 +4,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -11,6 +12,7 @@ from app.models.shared_truck import (
     Booking, Driver, LogisticsCompany, Offer, SharedCustomer, SharedTruckSettings,
     Stop, Trip, Truck, TruckCustomerAssignment, TruckDriverAssignment, TruckType
 )
+from app.auth import authenticate_dependency
 from app.services.shared_truck.matching import get_settings
 from app.services.shared_truck.notifications import send_booking_stop_otps
 from app.services.shared_truck.operations import (
@@ -88,6 +90,7 @@ class DriverCreate(BaseModel):
     phone: str
     licence_no: str
     licence_expiry: str
+    email: Optional[str] = None
     truck_id: Optional[str] = None
 
 
@@ -286,6 +289,40 @@ def create_driver(payload: DriverCreate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(driver)
     return driver
+
+
+@router.get("/trips/{trip_id}/stops")
+def list_trip_stops(
+    trip_id: str,
+    db: Session = Depends(get_db),
+    identity: dict = Depends(authenticate_dependency),
+):
+    trip = db.query(Trip).filter_by(id=trip_id).first()
+    if trip is None:
+        raise HTTPException(404, "Trip not found")
+    role = (identity.get("role") or "").upper()
+    if role == "DRIVER":
+        email = (identity.get("email") or "").strip().casefold()
+        driver = db.query(Driver).filter(func.lower(func.trim(Driver.email)) == email).first() if email else None
+        if driver is None or trip.driver_id != driver.id:
+            raise HTTPException(403, "This trip is not assigned to the authenticated driver")
+    elif role not in {"ADMIN", "BROKER"}:
+        raise HTTPException(403, "This user role cannot view trip stops")
+    rows = db.query(Stop).filter_by(trip_id=trip.id).order_by(Stop.seq.asc()).all()
+    return [
+        {
+            "id": stop.id,
+            "trip_id": stop.trip_id,
+            "booking_id": stop.booking_id,
+            "type": stop.type,
+            "lat": stop.lat,
+            "lng": stop.lng,
+            "seq": stop.seq,
+            "status": stop.status,
+            "eta": stop.eta,
+        }
+        for stop in rows
+    ]
 
 
 @router.get("/drivers")

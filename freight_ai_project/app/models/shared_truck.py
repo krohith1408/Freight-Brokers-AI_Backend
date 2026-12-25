@@ -96,6 +96,7 @@ class Driver(Base):
     phone = Column(String(50), nullable=False)
     licence_no = Column(String(100), nullable=False)
     licence_expiry = Column(String(32), nullable=False)  # YYYY-MM-DD
+    email = Column(String(255), nullable=True, index=True)
     truck_id = Column(String(36), ForeignKey("trucks.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
