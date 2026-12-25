@@ -334,9 +334,23 @@ def complete_stop(
     truck = db.query(Truck).filter_by(id=trip.truck_id).with_for_update().first()
     booking = db.query(Booking).filter_by(id=stop.booking_id).first() if stop.booking_id else None
 
+    earlier_stops = db.query(Stop).filter(
+        Stop.trip_id == trip.id, Stop.seq < stop.seq, Stop.status != "DONE"
+    ).count()
+    if earlier_stops:
+        raise ProofVerificationError("Stops must be completed in trip order")
+
     if stop.type in {"PICKUP", "DROP"}:
         if not photo_url or not photo_url.strip():
             raise ProofVerificationError("Photo proof is required (GPS alone cannot complete pickup/delivery)")
+        if stop.type == "DROP":
+            pickup = db.query(Stop).filter(
+                Stop.trip_id == trip.id,
+                Stop.booking_id == stop.booking_id,
+                Stop.type == "PICKUP",
+            ).first()
+            if pickup is None or pickup.status != "DONE":
+                raise ProofVerificationError("Booking must be picked up before delivery")
         expected_otp = booking.pickup_otp if stop.type == "PICKUP" else booking.drop_otp
         if not otp or otp.strip() != expected_otp:
             raise ProofVerificationError("Invalid OTP for stop completion")
