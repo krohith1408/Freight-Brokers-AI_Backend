@@ -1,0 +1,24 @@
+From: Priya Nair <pnair@chemlink.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] Rate Request: Liquid Chemicals Los Angeles CA to Dallas TX
+Date: Thu, 10 Dec 2026 08:45:00 +0000
+Received: by freightiq-simulator; Thu, 10 Dec 2026 08:46:00 +0000
+Message-ID: <rfq-013@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Hello,
+
+Please quote transport for bulk liquid chemicals on the lane below:
+Origin: Los Angeles, CA 90001
+Destination: Dallas, TX 75201
+Pickup Date: 2026-12-20
+Delivery Date: 2026-12-22
+Commodity: Liquid Chemicals
+Weight: 40,000 lbs
+Company: ChemLink Industrial Corp
+Phone: 713-555-0188
+
+This is synthetic training/demo data. Do not send this message to a customer.

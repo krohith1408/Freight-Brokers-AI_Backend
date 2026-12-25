@@ -7,6 +7,39 @@ import olefile
 from app.services.parsers.email_parser import EmailParser
 from app.services.extractor import RFQExtractor
 
+
+def test_labeled_contact_email_overrides_forwarder_sender():
+    evidence = {}
+    customer = RFQExtractor._extract_customer_info(
+        {
+            "sender_email": "forwarder@example.com",
+            "sender_name": "Freight Forwarder",
+            "full_text": "Email Address: michael.johnson@globalautoparts.com",
+        },
+        evidence,
+    )
+
+    assert customer["email"] == "michael.johnson@globalautoparts.com"
+    assert evidence["customer_email"]["source_location"] == "document_contact_email"
+
+
+def test_separate_origin_and_destination_city_state_zip_labels_are_extracted():
+    text = (
+        "Origin City: Chicago\nOrigin State: IL\nOrigin ZIP: 60609\n"
+        "Destination City: Dallas\nDestination State: TX\nDestination ZIP: 75201\n"
+        "Thank you,\nMichael Johnson"
+    )
+
+    origin = RFQExtractor._extract_location(text, is_origin=True)
+    destination = RFQExtractor._extract_location(text, is_origin=False)
+
+    assert (origin["city"], origin["state"], origin["zip"], origin["raw"]) == (
+        "Chicago", "IL", "60609", "Chicago, IL 60609",
+    )
+    assert (destination["city"], destination["state"], destination["zip"], destination["raw"]) == (
+        "Dallas", "TX", "75201", "Dallas, TX 75201",
+    )
+
 def test_email_parser_multipart_attachment():
     raw_multipart = (
         "From: Alice Shipper <alice@shippersrus.com>\r\n"
@@ -48,7 +81,7 @@ def test_email_parser_multipart_attachment():
         assert extracted["equipment_type"] == "Reefer"
         assert extracted["weight_lbs"] == 41500.0
         assert extracted["commodity"] == "Poultry"
-        assert extracted["missing_fields"] == []
+        assert extracted["missing_fields"] == ["customer_phone"]
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)

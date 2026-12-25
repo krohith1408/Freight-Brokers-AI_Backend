@@ -1,0 +1,24 @@
+From: Riley Carter <customer06@example.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] Please quote reefer freight Miami FL to Nashville TN
+Date: Wed, 18 Nov 2026 09:00:00 +0000
+Received: by freightiq-simulator; Wed, 18 Nov 2026 09:02:00 +0000
+Message-ID: <rfq-006@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Please quote this temperature controlled freight load.
+Origin: Miami, FL 33101
+Destination: Nashville, TN 37201
+Pickup Date: 12/07/2026
+Delivery Date: 12/09/2026
+Equipment: Refrigerated trailer (Reefer)
+Commodity: Fresh citrus
+Weight: 39,200 lbs
+Pallets: 26
+Company: Sunvale Produce Co
+Phone: 305-555-0106
+
+This is synthetic training/demo data. Do not send this message to a customer.

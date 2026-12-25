@@ -1,0 +1,24 @@
+From: Dakota Martinez <customer09@example.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] Freight RFQ: Hazmat load Houston TX to Memphis TN
+Date: Sat, 21 Nov 2026 09:00:00 +0000
+Received: by freightiq-simulator; Sat, 21 Nov 2026 09:02:00 +0000
+Message-ID: <rfq-009@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Please quote this regulated freight load.
+Origin: Houston, TX 77002
+Destination: Memphis, TN 38103
+Pickup Date: 12/10/2026
+Delivery Date: 12/12/2026
+Equipment: Dry Van
+Commodity: Class 3 packaged chemicals
+Weight: 31,000 lbs
+Special requirement: Hazardous Materials (Hazmat), placards required
+Company: Frontier Chemical Supply
+Phone: 713-555-0109
+
+This is synthetic training/demo data. Do not send this message to a customer.

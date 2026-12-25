@@ -1,0 +1,26 @@
+From: Marcus Vance <mvance@apexsteel.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] Freight Quote: Steel Coils Chicago IL to Dallas TX
+Date: Thu, 10 Dec 2026 08:30:00 +0000
+Received: by freightiq-simulator; Thu, 10 Dec 2026 08:31:00 +0000
+Message-ID: <rfq-012@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Hi Dispatch,
+
+We need a rate quote for moving industrial steel coils. Please advise the right transport vehicle and cost.
+Origin: Chicago, IL 60609
+Destination: Dallas, TX 75201
+Pickup Date: 2026-12-19
+Delivery Date: 2026-12-21
+Commodity: Steel Coils
+Weight: 42,000 lbs
+Pallets: 10
+Special Requirements: Tarping
+Company: Apex Steel Works
+Phone: 312-555-0177
+
+This is synthetic training/demo data. Do not send this message to a customer.

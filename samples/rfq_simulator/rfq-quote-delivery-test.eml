@@ -1,0 +1,23 @@
+From: Rohith Kumar <rohithkumar09@gmail.com>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATOR TEST] Freight quote request: Dallas TX to Chicago IL
+Date: Sun, 22 Nov 2026 09:00:00 +0000
+Message-ID: <rfq-quote-delivery-test-001@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Please quote this freight load.
+Origin: Dallas, TX 75201
+Destination: Chicago, IL 60601
+Pickup Date: 12/02/2026
+Delivery Date: 12/04/2026
+Equipment: 53 ft Dry Van
+Commodity: Packaged groceries
+Weight: 38,000 lbs
+Pallets: 24
+Company: FreightIQ Quote Simulator
+Phone: 312-555-0101
+
+This is a test RFQ for the FreightIQ quotation workflow.

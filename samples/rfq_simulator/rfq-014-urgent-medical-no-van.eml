@@ -1,0 +1,27 @@
+From: Dr. Sam Patel <spatel@medexpress.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] ASAP Urgent Medical Supplies Los Angeles CA to Dallas TX
+Date: Thu, 10 Dec 2026 09:00:00 +0000
+Received: by freightiq-simulator; Thu, 10 Dec 2026 09:01:00 +0000
+Message-ID: <rfq-014@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Team,
+
+We have an urgent expedited shipment of medical diagnostic kits that must move immediately.
+Origin: Los Angeles, CA 90001
+Destination: Dallas, TX 75201
+Pickup Date: 2026-12-12
+Pickup Time Window: ASAP Immediate Pickup
+Delivery Date: 2026-12-13
+Delivery Time Window: Priority Next-Day
+Commodity: Medical Supplies
+Weight: 1,800 lbs
+Pallets: 2
+Company: MedExpress Diagnostics
+Phone: 469-555-0122
+
+This is synthetic training/demo data. Do not send this message to a customer.

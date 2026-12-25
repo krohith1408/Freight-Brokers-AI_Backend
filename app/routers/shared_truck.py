@@ -1,0 +1,332 @@
+"""Shared Truck Freight APIs (PDF Section 10 + Settings, Simulator Seed, & Recommendations)."""
+from datetime import datetime, timedelta
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models.shared_truck import (
+    Booking, Driver, Offer, SharedCustomer, SharedTruckSettings, Stop, Trip, Truck
+)
+from app.services.shared_truck.matching import get_settings
+from app.services.shared_truck.operations import (
+    OfferExpiredError,
+    OfferStaleError,
+    ProofVerificationError,
+    accept_offer,
+    cancel_booking,
+    complete_stop,
+    expire_stale_offers_and_bookings,
+    match_and_offer_booking,
+    recommend_for_truck,
+    reject_offer,
+    report_breakdown,
+    update_truck_location,
+)
+
+router = APIRouter(prefix="/api/v1/shared", tags=["Shared Truck Freight"])
+
+
+class TruckCreate(BaseModel):
+    reg_no: str
+    body_type: str = "DRY_VAN"
+    max_weight_kg: float
+    max_volume_m3: float
+    cost_per_km: float = 25.0
+    load_kg: float = 0.0
+    load_m3: float = 0.0
+    current_lat: Optional[float] = None
+    current_lng: Optional[float] = None
+    documents_valid: bool = True
+    status: str = "IDLE"
+
+
+class DriverCreate(BaseModel):
+    name: str
+    phone: str
+    licence_no: str
+    licence_expiry: str
+    truck_id: Optional[str] = None
+
+
+class CustomerCreate(BaseModel):
+    name: str
+    phone: str
+    address: Optional[str] = None
+    gst_no: Optional[str] = None
+
+
+class SettingsUpdate(BaseModel):
+    max_detour_km: Optional[float] = None
+    max_empty_pickup_km: Optional[float] = None
+    offer_expiry_seconds: Optional[int] = None
+    gps_max_age_seconds: Optional[int] = None
+    arrival_radius_meters: Optional[float] = None
+    search_radius_km: Optional[float] = None
+    wait_bonus_per_hour: Optional[float] = None
+    avg_speed_kmh: Optional[float] = None
+
+
+class BookingCreate(BaseModel):
+    customer_id: str
+    pickup_lat: float
+    pickup_lng: float
+    drop_lat: float
+    drop_lng: float
+    weight_kg: float
+    volume_m3: float
+    material_type: str = "GENERAL"
+    price: float
+    ready_at: datetime
+    deliver_by: datetime
+
+
+class TripCreate(BaseModel):
+    truck_id: str
+    driver_id: Optional[str] = None
+    end_lat: float
+    end_lng: float
+
+
+class LocationUpdate(BaseModel):
+    lat: float
+    lng: float
+    speed: float = 0.0
+
+
+class StopCompleteRequest(BaseModel):
+    otp: str
+    photo_url: str
+    actual_weight_kg: Optional[float] = None
+
+
+@router.get("/settings")
+def get_shared_settings(db: Session = Depends(get_db)):
+    return get_settings(db)
+
+
+@router.patch("/settings")
+def update_shared_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
+    cfg = get_settings(db)
+    for k, v in payload.model_dump(exclude_none=True).items():
+        setattr(cfg, k, v)
+    db.commit()
+    db.refresh(cfg)
+    return cfg
+
+
+@router.post("/trucks", status_code=201)
+def create_truck(payload: TruckCreate, db: Session = Depends(get_db)):
+    if db.query(Truck).filter_by(reg_no=payload.reg_no).first():
+        raise HTTPException(409, "Truck reg_no already exists")
+    truck = Truck(
+        **payload.model_dump(),
+        last_gps_at=datetime.utcnow() if payload.current_lat is not None else None,
+    )
+    db.add(truck)
+    db.commit()
+    db.refresh(truck)
+    return truck
+
+
+@router.get("/trucks")
+def list_trucks(db: Session = Depends(get_db)):
+    return db.query(Truck).order_by(Truck.created_at.desc()).all()
+
+
+@router.post("/drivers", status_code=201)
+def create_driver(payload: DriverCreate, db: Session = Depends(get_db)):
+    driver = Driver(**payload.model_dump())
+    db.add(driver)
+    db.commit()
+    db.refresh(driver)
+    return driver
+
+
+@router.get("/drivers")
+def list_drivers(db: Session = Depends(get_db)):
+    return db.query(Driver).all()
+
+
+@router.post("/customers", status_code=201)
+def create_shared_customer(payload: CustomerCreate, db: Session = Depends(get_db)):
+    cust = SharedCustomer(**payload.model_dump())
+    db.add(cust)
+    db.commit()
+    db.refresh(cust)
+    return cust
+
+
+@router.get("/customers")
+def list_shared_customers(db: Session = Depends(get_db)):
+    return db.query(SharedCustomer).all()
+
+
+@router.post("/bookings", status_code=201)
+def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
+    if not db.query(SharedCustomer).filter_by(id=payload.customer_id).first():
+        raise HTTPException(404, "Customer not found")
+    booking = Booking(**payload.model_dump(), status="NEW")
+    db.add(booking)
+    db.flush()
+    match_res = match_and_offer_booking(db, booking)
+    db.commit()
+    db.refresh(booking)
+    return {"booking": booking, "matching": match_res}
+
+
+@router.get("/bookings/{booking_id}")
+def get_booking_status(booking_id: str, db: Session = Depends(get_db)):
+    booking = db.query(Booking).filter_by(id=booking_id).first()
+    if not booking:
+        raise HTTPException(404, "Booking not found")
+    truck = db.query(Truck).filter_by(id=booking.truck_id).first() if booking.truck_id else None
+    drop_stop = db.query(Stop).filter(Stop.booking_id == booking.id, Stop.type == "DROP").first()
+    return {
+        "booking": booking,
+        "truck_location": {"lat": truck.current_lat, "lng": truck.current_lng, "last_gps_at": truck.last_gps_at} if truck else None,
+        "eta": drop_stop.eta if drop_stop else None,
+    }
+
+
+@router.post("/bookings/{booking_id}/cancel")
+def cancel_booking_route(booking_id: str, db: Session = Depends(get_db)):
+    try:
+        return cancel_booking(db, booking_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/trips", status_code=201)
+def start_trip(payload: TripCreate, db: Session = Depends(get_db)):
+    truck = db.query(Truck).filter_by(id=payload.truck_id).first()
+    if not truck:
+        raise HTTPException(404, "Truck not found")
+    trip = Trip(truck_id=truck.id, driver_id=payload.driver_id, status="ACTIVE", started_at=datetime.utcnow())
+    db.add(trip)
+    db.flush()
+    db.add(Stop(trip_id=trip.id, booking_id=None, type="END", lat=payload.end_lat, lng=payload.end_lng, seq=1, status="PENDING"))
+    truck.status = "ON_TRIP"
+    truck.version += 1
+    db.commit()
+    db.refresh(trip)
+    return trip
+
+
+@router.post("/trucks/{truck_id}/location")
+def post_truck_location(truck_id: str, payload: LocationUpdate, db: Session = Depends(get_db)):
+    try:
+        return update_truck_location(db, truck_id, payload.lat, payload.lng, payload.speed)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/trucks/{truck_id}/breakdown")
+def post_truck_breakdown(truck_id: str, db: Session = Depends(get_db)):
+    try:
+        return report_breakdown(db, truck_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/offers/{offer_id}/accept")
+def accept_offer_route(offer_id: str, db: Session = Depends(get_db)):
+    try:
+        return accept_offer(db, offer_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (OfferExpiredError, OfferStaleError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/offers/{offer_id}/reject")
+def reject_offer_route(offer_id: str, db: Session = Depends(get_db)):
+    try:
+        return reject_offer(db, offer_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/stops/{stop_id}/complete")
+def complete_stop_route(stop_id: str, payload: StopCompleteRequest, db: Session = Depends(get_db)):
+    try:
+        return complete_stop(db, stop_id, payload.otp, payload.photo_url, payload.actual_weight_kg)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ProofVerificationError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/recommend")
+def run_waiting_queue_and_expiry(db: Session = Depends(get_db)):
+    expiry_summary = expire_stale_offers_and_bookings(db)
+    trucks = db.query(Truck).filter(Truck.status.in_(["IDLE", "ON_TRIP"])).all()
+    offers_created = []
+    for t in trucks:
+        off = recommend_for_truck(db, t)
+        if off:
+            offers_created.append(off.id)
+    db.commit()
+    return {**expiry_summary, "recommended_offers": offers_created}
+
+
+@router.post("/simulator/seed")
+def seed_shared_truck_simulator_route(db: Session = Depends(get_db)):
+    """Seed realistic simulator trucks, drivers, customers, an active trip, and bookings."""
+    now = datetime.utcnow()
+    get_settings(db)
+
+    if db.query(Truck).filter_by(reg_no="KA-01-SIM-101").first():
+        return {"seeded": False, "message": "Simulator data already exists"}
+
+    # Truck 1: ON_TRIP 10,000 kg capacity with 4,000 kg on board heading to B (12.9716, 77.6946)
+    t1 = Truck(
+        reg_no="KA-01-SIM-101", body_type="DRY_VAN", max_weight_kg=10000.0, max_volume_m3=40.0,
+        cost_per_km=25.0, load_kg=4000.0, load_m3=15.0,
+        current_lat=12.9716, current_lng=77.5946, last_gps_at=now,
+        documents_valid=True, status="ON_TRIP",
+    )
+    # Truck 2: IDLE Reefer nearby
+    t2 = Truck(
+        reg_no="KA-02-SIM-202", body_type="REEFER", max_weight_kg=15000.0, max_volume_m3=50.0,
+        cost_per_km=32.0, load_kg=0.0, load_m3=0.0,
+        current_lat=12.9800, current_lng=77.6000, last_gps_at=now,
+        documents_valid=True, status="IDLE",
+    )
+    db.add_all([t1, t2])
+    db.flush()
+
+    d1 = Driver(name="Ravi Kumar", phone="9876543210", licence_no="KA01-2020-001", licence_expiry="2030-12-31", truck_id=t1.id)
+    d2 = Driver(name="Suresh Nair", phone="9876543211", licence_no="KA02-2021-002", licence_expiry="2030-12-31", truck_id=t2.id)
+    c1 = SharedCustomer(name="FreshFoods Ltd", phone="9900112233", address="Bengaluru", gst_no="29ABCDE1234F1Z5")
+    c2 = SharedCustomer(name="Metro Retail", phone="9900112244", address="Whitefield", gst_no="29ABCDE5678F1Z9")
+    db.add_all([d1, d2, c1, c2])
+    db.flush()
+
+    b_existing = Booking(
+        customer_id=c1.id, pickup_lat=12.9716, pickup_lng=77.5946,
+        drop_lat=12.9716, drop_lng=77.6946, weight_kg=4000.0, volume_m3=15.0,
+        material_type="GENERAL", price=4000.0,
+        ready_at=now - timedelta(hours=1), deliver_by=now + timedelta(hours=4),
+        status="PICKED_UP", truck_id=t1.id,
+    )
+    db.add(b_existing)
+    db.flush()
+
+    trip = Trip(truck_id=t1.id, driver_id=d1.id, status="ACTIVE", started_at=now - timedelta(minutes=30))
+    db.add(trip)
+    db.flush()
+    db.add(Stop(
+        trip_id=trip.id, booking_id=b_existing.id, type="DROP",
+        lat=12.9716, lng=77.6946, seq=1, status="PENDING",
+        deliver_by=now + timedelta(hours=4), weight_kg=4000.0, volume_m3=15.0,
+    ))
+    db.commit()
+    return {
+        "seeded": True,
+        "trucks": [t1.id, t2.id],
+        "customers": [c1.id, c2.id],
+        "active_trip_id": trip.id,
+    }

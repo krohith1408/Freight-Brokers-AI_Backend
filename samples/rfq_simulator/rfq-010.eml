@@ -1,0 +1,25 @@
+From: Parker Thompson <customer10@example.test>
+To: rfq-simulator@freightiq.local
+Subject:
+ [SIMULATED] Spot quote request: Cleveland, OH to Newark, NJ freight load
+Date: Sun, 22 Nov 2026 09:00:00 +0000
+Received: by freightiq-simulator; Sun, 22 Nov 2026 09:02:00 +0000
+Message-ID: <rfq-010@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+We are requesting a spot quote for this freight load.
+Origin: Cleveland, OH 44114
+Destination: Newark, NJ 07102
+Pickup Date: 12/11/2026
+Delivery Date: 12/13/2026
+Equipment: 53 ft Dry Van
+Commodity: Automotive components
+Weight: 36,700 lbs
+Pallets: 20
+Company: Lakeside Auto Components
+Phone: 216-555-0110
+
+This is synthetic training/demo data. Do not send this message to a customer.

@@ -1,0 +1,24 @@
+From: Jamie Wilson <customer08@example.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] RFQ quote needed: Portland OR to Los Angeles CA
+Date: Fri, 20 Nov 2026 09:00:00 +0000
+Received: by freightiq-simulator; Fri, 20 Nov 2026 09:02:00 +0000
+Message-ID: <rfq-008@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Please quote this LTL freight shipment.
+Origin: Portland, OR 97204
+Destination: Los Angeles, CA 90012
+Pickup Date: 12/09/2026
+Delivery Date: 12/11/2026
+Equipment: Dry Van
+Commodity: Furniture and home goods
+Weight: 12,600 lbs
+Pallets: 12
+Company: Pacific Home Goods
+Phone: 503-555-0108
+
+This is synthetic training/demo data. Do not send this message to a customer.

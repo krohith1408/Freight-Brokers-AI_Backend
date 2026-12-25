@@ -1,0 +1,11 @@
+period,region_code,region_name,price_per_gallon,product,product_description,currency,unit,source
+2026-W46,NUS,U.S. National Average,3.854,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W45,NUS,U.S. National Average,3.842,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W44,NUS,U.S. National Average,3.83,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W43,NUS,U.S. National Average,3.858,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W46,R10,East Coast (PADD 1),3.91,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W46,R20,Midwest (PADD 2),3.792,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W46,R30,Gulf Coast (PADD 3),3.541,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W46,R40,Rocky Mountain (PADD 4),3.98,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W46,R50,West Coast (PADD 5),4.482,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)
+2026-W46,CA,California,4.965,EPD2D,No. 2 Diesel Retail Prices,USD,Dollars per Gallon,U.S. Energy Information Administration (EIA)

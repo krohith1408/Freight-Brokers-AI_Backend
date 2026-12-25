@@ -1,0 +1,25 @@
+From: Taylor Brooks <customer03@example.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] RFQ / Flatbed rate needed Phoenix AZ to Denver CO
+Date: Sun, 15 Nov 2026 09:00:00 +0000
+Received: by freightiq-simulator; Sun, 15 Nov 2026 09:02:00 +0000
+Message-ID: <rfq-003@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Please provide a rate for this freight load.
+Origin: Phoenix, AZ 85004
+Destination: Denver, CO 80202
+Pickup Date: 12/04/2026
+Delivery Date: 12/06/2026
+Equipment: Flatbed with tarps
+Commodity: Building lumber
+Weight: 42,000 lbs
+Pallets: 18
+Special requirement: Tarp required
+Company: Red Mesa Building Supply
+Phone: 602-555-0103
+
+This is synthetic training/demo data. Do not send this message to a customer.

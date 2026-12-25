@@ -1,0 +1,24 @@
+From: Casey Nguyen <customer04@example.test>
+To: rfq-simulator@freightiq.local
+Subject: [SIMULATED] Freight quote request: Seattle WA to Sacramento CA
+Date: Mon, 16 Nov 2026 09:00:00 +0000
+Received: by freightiq-simulator; Mon, 16 Nov 2026 09:02:00 +0000
+Message-ID: <rfq-004@freightiq-simulator.local>
+X-FreightIQ-Simulator: true
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+We need a quote for this freight shipment.
+Origin: Seattle, WA 98101
+Destination: Sacramento, CA 95814
+Pickup Date: 12/05/2026
+Delivery Date: 12/07/2026
+Equipment: Dry Van
+Commodity: Medical supplies
+Weight: 19,800 lbs
+Pallets: 16
+Company: Evergreen Medical Distribution
+Phone: 206-555-0104
+
+This is synthetic training/demo data. Do not send this message to a customer.
