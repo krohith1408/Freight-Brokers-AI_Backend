@@ -20,12 +20,16 @@ def send_stop_otp(phone: str, event: str, otp: str) -> bool:
     if not all((account, token, sender)):
         logger.warning("Shared truck SMS delivery is not configured")
         return False
-    response = httpx.post(
-        f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages.json",
-        data={"To": phone, "From": sender, "Body": f"Your shared freight {event} verification code is {otp}."},
-        auth=(account, token),
-        timeout=10.0,
-    )
+    try:
+        response = httpx.post(
+            f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages.json",
+            data={"To": phone, "From": sender, "Body": f"Your shared freight {event} verification code is {otp}."},
+            auth=(account, token),
+            timeout=10.0,
+        )
+    except httpx.HTTPError:
+        logger.error("Shared truck SMS delivery failed for a customer")
+        return False
     if response.is_error:
         logger.error("Shared truck SMS delivery failed for a customer")
         return False
