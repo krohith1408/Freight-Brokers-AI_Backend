@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 from app.database import Base, get_db
 from app.config import settings
 from app.main import app
-from app.models.shared_truck import Booking, Stop, Truck
+from app.models.shared_truck import Booking, Driver, SharedCustomer, Stop, Trip, Truck
 
 engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
 Session = sessionmaker(bind=engine, autoflush=False)
@@ -276,3 +276,57 @@ def test_s32_pickup_on_long_route_far_from_any_stop_is_matched():
     point = lambda f: tuple(a + (b - a) * f for a, b in zip(BLR, CHENNAI))
     m = match(book("Customer B", point(0.4), point(0.6)))
     assert m["status"] == "OFFERED", "pickup and drop lie on the truck's line of travel"
+
+
+def test_driver_delivery_otp_is_sent_at_drop_and_closes_order(monkeypatch):
+    import app.routers.shared_truck as shared_api
+
+    now = datetime.utcnow()
+    customer_row = SharedCustomer(name="Delivery Customer", phone="9900000000")
+    truck_row = Truck(
+        reg_no=f"KA-{uuid.uuid4().hex[:6]}", body_type="DRY_VAN", max_weight_kg=10000,
+        max_volume_m3=40, cost_per_km=1, current_lat=BLR[0], current_lng=BLR[1],
+        last_gps_at=now, status="ON_TRIP",
+    )
+    driver = Driver(name="Assigned Driver", phone="9000000000", licence_no="L1",
+                    licence_expiry="2030-01-01", email="driver@example.test")
+    db = Session()
+    db.add_all([customer_row, truck_row, driver]); db.flush()
+    driver.truck_id = truck_row.id
+    booking = Booking(
+        customer_id=customer_row.id, pickup_lat=BLR[0], pickup_lng=BLR[1],
+        drop_lat=MYSURU[0], drop_lng=MYSURU[1], weight_kg=3000, volume_m3=10,
+        material_type="GENERAL", price=20000, ready_at=now, deliver_by=now + timedelta(hours=12),
+        status="ASSIGNED", truck_id=truck_row.id,
+    )
+    db.add(booking); db.flush()
+    trip = Trip(truck_id=truck_row.id, driver_id=driver.id, status="ACTIVE", started_at=now)
+    db.add(trip); db.flush()
+    pickup = Stop(trip_id=trip.id, booking_id=booking.id, type="PICKUP", lat=BLR[0], lng=BLR[1],
+                  seq=1, status="PENDING", weight_kg=booking.weight_kg, volume_m3=booking.volume_m3)
+    drop = Stop(trip_id=trip.id, booking_id=booking.id, type="DROP", lat=MYSURU[0], lng=MYSURU[1],
+                seq=2, status="PENDING", weight_kg=booking.weight_kg, volume_m3=booking.volume_m3)
+    db.add_all([pickup, drop]); db.commit()
+
+    sent = []
+    monkeypatch.setattr(shared_api, "send_customer_pickup_otp", lambda phone, otp: sent.append((phone, "pickup", otp)) or True)
+    monkeypatch.setattr(shared_api, "send_customer_delivery_otp", lambda phone, otp: sent.append((phone, "delivery", otp)) or True)
+    identity = {"role": "DRIVER", "email": driver.email}
+
+    shared_api.post_truck_location(
+        truck_row.id, shared_api.LocationUpdate(lat=BLR[0], lng=BLR[1]), db, identity
+    )
+    assert sent == [(customer_row.phone, "pickup", booking.pickup_otp)]
+    shared_api.complete_stop_route(
+        pickup.id, shared_api.StopCompleteRequest(otp=booking.pickup_otp, photo_url="pickup.jpg"), db, identity
+    )
+    shared_api.post_truck_location(
+        truck_row.id, shared_api.LocationUpdate(lat=MYSURU[0], lng=MYSURU[1]), db, identity
+    )
+    assert sent[-1] == (customer_row.phone, "delivery", booking.drop_otp)
+    completed = shared_api.complete_stop_route(
+        drop.id, shared_api.StopCompleteRequest(otp=booking.drop_otp, photo_url="delivery.jpg"), db, identity
+    )
+    assert completed["status"] == "DONE"
+    assert booking.status == "DELIVERED"
+    db.close()
