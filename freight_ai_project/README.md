@@ -2,6 +2,12 @@
 
 This repository implements the **Manual Upload First** stage of the Freight Broker AI RFQ workflow. It provides high-performance FastAPI endpoints for manual upload, automated parsing, entity extraction, evidence mapping, database persistence with UUIDs, and broker quote review/approval.
 
+## RabbitMQ and Celery email backend
+
+Outbound emails are queued to RabbitMQ and sent by a Celery worker. Celery Beat schedules
+IMAP reply checks. Configure the mail account in `.env`, then run `docker compose up --build -d`.
+See [`email_queue/README.md`](email_queue/README.md) for the flow and standalone commands.
+
 ---
 
 ## 🎯 Architecture & Workflow

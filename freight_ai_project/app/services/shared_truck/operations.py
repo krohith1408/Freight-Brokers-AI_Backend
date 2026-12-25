@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 
 from app.models.shared_truck import (
-    Booking, Driver, Offer, SharedTruckSettings, Stop, Trip, Truck, TruckLocation
+    Booking, Driver, Offer, SharedTruckSettings, Stop, Trip, Truck, TruckCustomerAssignment, TruckLocation
 )
 from app.services.shared_truck.matching import (
     MatchResult,
@@ -196,6 +196,20 @@ def accept_offer(db: Session, offer_id: str, now: datetime | None = None) -> dic
     trip = _save_trip_and_stops(db, truck, match.route, now, cfg.avg_speed_kmh)
     booking.status = "ASSIGNED"
     booking.truck_id = truck.id
+    assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
+    if assignment is None:
+        db.add(TruckCustomerAssignment(
+            truck_id=truck.id,
+            customer_id=booking.customer_id,
+            booking_id=booking.id,
+            status="ACTIVE",
+            assigned_at=now,
+        ))
+    else:
+        assignment.truck_id = truck.id
+        assignment.customer_id = booking.customer_id
+        assignment.status = "ACTIVE"
+        assignment.ended_at = None
     offer.status = "ACCEPTED"
     truck.status = "ON_TRIP"
     truck.version += 1
@@ -358,6 +372,10 @@ def complete_stop(
         truck.load_kg = max(0.0, float(truck.load_kg) - float(booking.weight_kg))
         truck.load_m3 = max(0.0, float(truck.load_m3) - float(booking.volume_m3))
         booking.status = "DELIVERED"
+        assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
+        if assignment:
+            assignment.status = "COMPLETED"
+            assignment.ended_at = now
 
     stop.status = "DONE"
     stop.proof_photo = photo_url
@@ -393,6 +411,10 @@ def cancel_booking(db: Session, booking_id: str, now: datetime | None = None) ->
 
     if booking.status == "PICKED_UP":
         booking.status = "CANCELLED"
+        assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
+        if assignment:
+            assignment.status = "CANCELLED"
+            assignment.ended_at = now
         booking.notes = "Cancelled after pickup; space remains used until unloaded at return/new drop."
         db.commit()
         return {"booking_id": booking.id, "status": "CANCELLED", "after_pickup": True}
@@ -404,6 +426,10 @@ def cancel_booking(db: Session, booking_id: str, now: datetime | None = None) ->
     truck = db.query(Truck).filter_by(id=booking.truck_id).first() if booking.truck_id else None
     db.query(Stop).filter(Stop.booking_id == booking.id, Stop.status != "DONE").delete(synchronize_session=False)
     booking.status = "CANCELLED"
+    assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
+    if assignment:
+        assignment.status = "CANCELLED"
+        assignment.ended_at = now
     booking.truck_id = None
     recommended_offer = None
     if truck:
@@ -427,6 +453,7 @@ def report_breakdown(db: Session, truck_id: str, now: datetime | None = None) ->
         raise ValueError("Truck not found")
 
     truck.status = "BREAKDOWN"
+    truck.lifecycle_status = "UNDER_REPAIR"
     truck.version += 1
     for off in db.query(Offer).filter(Offer.truck_id == truck.id, Offer.status == "PENDING").all():
         off.status = "EXPIRED"

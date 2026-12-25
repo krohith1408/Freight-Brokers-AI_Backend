@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.config import settings
 from app.models.quotation import QuotationAuditLog, QuotationCalculation
 from app.models.rfq import RFQRecord
 from app.schemas.quotation import (
@@ -350,6 +351,20 @@ def send_quotation(quotation_id: str, db: Session = Depends(get_db)):
     if not rfq.customer_email or "@" not in rfq.customer_email:
         raise HTTPException(status_code=422, detail="This RFQ has no valid customer email address")
 
+    if settings.EMAIL_CELERY_ENABLED:
+        from email_queue.tasks import deliver_quotation
+        quotation.status = "QUEUED"
+        quotation.delivery_error = None
+        db.commit()
+        try:
+            deliver_quotation.delay(quotation.id, rfq.id)
+        except Exception as exc:
+            quotation.status = "APPROVED"
+            quotation.delivery_error = f"Email queue unavailable: {exc}"[:2000]
+            db.commit()
+            raise HTTPException(status_code=503, detail="Email queue is unavailable; quotation remains approved") from exc
+        db.refresh(quotation)
+        return quotation
     try:
         deliver_approved_quotation(db, quotation, rfq, sender=send_email)
     except MailSendError as exc:

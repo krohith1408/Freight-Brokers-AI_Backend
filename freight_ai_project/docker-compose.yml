@@ -1,5 +1,26 @@
 version: '3.8'
 
+x-freight-app-environment: &freight-app-environment
+  DATABASE_URL: postgresql+psycopg2://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/${DB_NAME:-freight_brokers_ai_project}
+  CELERY_BROKER_URL: amqp://guest:guest@rabbitmq:5672//
+  CELERY_RESULT_BACKEND: rpc://
+  EMAIL_CELERY_ENABLED: "true"
+  EMAIL_AUTO_SYNC_ENABLED: ${EMAIL_AUTO_SYNC_ENABLED:-true}
+  EMAIL_ADDRESS: ${EMAIL_ADDRESS:-}
+  EMAIL_AUTH_METHOD: ${EMAIL_AUTH_METHOD:-app_password}
+  EMAIL_APP_PASSWORD: ${EMAIL_APP_PASSWORD:-}
+  EMAIL_OAUTH_ACCESS_TOKEN: ${EMAIL_OAUTH_ACCESS_TOKEN:-}
+  EMAIL_PROVIDER: ${EMAIL_PROVIDER:-gmail}
+  IMAP_HOST: ${IMAP_HOST:-imap.gmail.com}
+  IMAP_PORT: ${IMAP_PORT:-993}
+  IMAP_USE_SSL: ${IMAP_USE_SSL:-true}
+  SMTP_HOST: ${SMTP_HOST:-smtp.gmail.com}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+  EMAIL_FOLDER: ${EMAIL_FOLDER:-INBOX}
+  EMAIL_SYNC_FOLDERS: ${EMAIL_SYNC_FOLDERS:-INBOX,[Gmail]/Spam}
+  EMAIL_SYNC_INTERVAL_SECONDS: ${EMAIL_SYNC_INTERVAL_SECONDS:-10}
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -14,6 +35,11 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./sql/postgres_rfq_schema.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-freight_brokers_ai_project}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   ollama:
     image: ollama/ollama:latest
@@ -41,6 +67,74 @@ services:
     entrypoint: ["/bin/sh", "-c", "ollama pull \"$OLLAMA_MODEL\""]
     restart: "no"
 
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: freight_brokers_rabbitmq
+    restart: unless-stopped
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    container_name: freight_brokers_api
+    restart: unless-stopped
+    environment: *freight-app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  email-worker:
+    build: .
+    container_name: freight_brokers_email_worker
+    restart: unless-stopped
+    environment: *freight-app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: ["celery", "-A", "email_queue.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=celery", "--concurrency=1"]
+
+  email-sync-worker:
+    build: .
+    container_name: freight_brokers_email_sync_worker
+    restart: unless-stopped
+    environment: *freight-app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: ["celery", "-A", "email_queue.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=email_sync", "--concurrency=1"]
+
+  email-beat:
+    build: .
+    container_name: freight_brokers_email_beat
+    restart: unless-stopped
+    environment: *freight-app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    command: ["celery", "-A", "email_queue.celery_app:celery_app", "beat", "--loglevel=INFO"]
+
 volumes:
   pgdata:
+    name: freight_brokers_ai_project_pgdata
+    external: true
   ollama_data:
+    name: freight_brokers_ai_project_ollama_data
+    external: true
+  rabbitmq_data:

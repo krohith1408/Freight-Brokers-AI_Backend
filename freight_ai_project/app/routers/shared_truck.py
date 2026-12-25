@@ -3,12 +3,13 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.shared_truck import (
-    Booking, Driver, Offer, SharedCustomer, SharedTruckSettings, Stop, Trip, Truck
+    Booking, Driver, LogisticsCompany, Offer, SharedCustomer, SharedTruckSettings,
+    Stop, Trip, Truck, TruckCustomerAssignment, TruckDriverAssignment, TruckType
 )
 from app.services.shared_truck.matching import get_settings
 from app.services.shared_truck.operations import (
@@ -31,6 +32,8 @@ router = APIRouter(prefix="/api/v1/shared", tags=["Shared Truck Freight"])
 
 class TruckCreate(BaseModel):
     reg_no: str
+    logistics_company_id: Optional[str] = None
+    truck_type_id: Optional[str] = None
     body_type: str = "DRY_VAN"
     max_weight_kg: float
     max_volume_m3: float
@@ -41,6 +44,39 @@ class TruckCreate(BaseModel):
     current_lng: Optional[float] = None
     documents_valid: bool = True
     status: str = "IDLE"
+    lifecycle_status: str = Field(default="ONBOARDING", pattern="^(ONBOARDING|READY_TO_LOAD|UNDER_REPAIR|REPAIRED)$")
+
+
+class LogisticsCompanyCreate(BaseModel):
+    name: str
+    registration_no: Optional[str] = None
+    contact_name: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    address: Optional[str] = None
+
+
+class LogisticsCompanyStatusUpdate(BaseModel):
+    status: str = Field(pattern="^(ONBOARDING|ACTIVE|SUSPENDED)$")
+
+
+class TruckTypeCreate(BaseModel):
+    code: str
+    name: str
+    body_type: str
+    wheel_count: Optional[int] = None
+    axle_count: Optional[int] = None
+    default_max_weight_kg: Optional[float] = None
+    default_max_volume_m3: Optional[float] = None
+    description: Optional[str] = None
+
+
+class TruckLifecycleUpdate(BaseModel):
+    lifecycle_status: str = Field(pattern="^(ONBOARDING|READY_TO_LOAD|UNDER_REPAIR|REPAIRED)$")
+
+
+class TruckDriverAssignRequest(BaseModel):
+    driver_id: str
 
 
 class DriverCreate(BaseModel):
@@ -107,6 +143,49 @@ def get_shared_settings(db: Session = Depends(get_db)):
     return get_settings(db)
 
 
+@router.post("/logistics-companies", status_code=201)
+def create_logistics_company(payload: LogisticsCompanyCreate, db: Session = Depends(get_db)):
+    company = LogisticsCompany(**payload.model_dump())
+    db.add(company)
+    db.commit()
+    db.refresh(company)
+    return company
+
+
+@router.get("/logistics-companies")
+def list_logistics_companies(db: Session = Depends(get_db)):
+    return db.query(LogisticsCompany).order_by(LogisticsCompany.created_at.desc()).all()
+
+
+@router.patch("/logistics-companies/{company_id}/status")
+def update_logistics_company_status(company_id: str, payload: LogisticsCompanyStatusUpdate, db: Session = Depends(get_db)):
+    company = db.query(LogisticsCompany).filter_by(id=company_id).first()
+    if not company:
+        raise HTTPException(404, "Logistics company not found")
+    company.status = payload.status
+    db.commit()
+    db.refresh(company)
+    return company
+
+
+@router.post("/truck-types", status_code=201)
+def create_truck_type(payload: TruckTypeCreate, db: Session = Depends(get_db)):
+    if db.query(TruckType).filter_by(code=payload.code.strip().upper()).first():
+        raise HTTPException(409, "Truck type code already exists")
+    data = payload.model_dump()
+    data["code"] = data["code"].strip().upper()
+    truck_type = TruckType(**data)
+    db.add(truck_type)
+    db.commit()
+    db.refresh(truck_type)
+    return truck_type
+
+
+@router.get("/truck-types")
+def list_truck_types(db: Session = Depends(get_db)):
+    return db.query(TruckType).filter_by(is_active=True).order_by(TruckType.name).all()
+
+
 @router.patch("/settings")
 def update_shared_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
     cfg = get_settings(db)
@@ -121,6 +200,10 @@ def update_shared_settings(payload: SettingsUpdate, db: Session = Depends(get_db
 def create_truck(payload: TruckCreate, db: Session = Depends(get_db)):
     if db.query(Truck).filter_by(reg_no=payload.reg_no).first():
         raise HTTPException(409, "Truck reg_no already exists")
+    if payload.logistics_company_id and not db.query(LogisticsCompany).filter_by(id=payload.logistics_company_id).first():
+        raise HTTPException(404, "Logistics company not found")
+    if payload.truck_type_id and not db.query(TruckType).filter_by(id=payload.truck_type_id, is_active=True).first():
+        raise HTTPException(404, "Active truck type not found")
     truck = Truck(
         **payload.model_dump(),
         last_gps_at=datetime.utcnow() if payload.current_lat is not None else None,
@@ -136,10 +219,60 @@ def list_trucks(db: Session = Depends(get_db)):
     return db.query(Truck).order_by(Truck.created_at.desc()).all()
 
 
+@router.get("/trucks/{truck_id}")
+def get_truck_detail(truck_id: str, db: Session = Depends(get_db)):
+    truck = db.query(Truck).filter_by(id=truck_id).first()
+    if not truck:
+        raise HTTPException(404, "Truck not found")
+    company = db.query(LogisticsCompany).filter_by(id=truck.logistics_company_id).first() if truck.logistics_company_id else None
+    truck_type = db.query(TruckType).filter_by(id=truck.truck_type_id).first() if truck.truck_type_id else None
+    driver_assignments = db.query(TruckDriverAssignment).filter_by(truck_id=truck.id).order_by(TruckDriverAssignment.assigned_at.desc()).all()
+    customer_assignments = db.query(TruckCustomerAssignment).filter_by(truck_id=truck.id).order_by(TruckCustomerAssignment.assigned_at.desc()).all()
+    return {
+        "truck": truck,
+        "logistics_company": company,
+        "truck_type": truck_type,
+        "driver_assignments": [
+            {"assignment": item, "driver": db.query(Driver).filter_by(id=item.driver_id).first()}
+            for item in driver_assignments
+        ],
+        "customer_assignments": [
+            {
+                "assignment": item,
+                "customer": db.query(SharedCustomer).filter_by(id=item.customer_id).first(),
+                "booking": db.query(Booking).filter_by(id=item.booking_id).first(),
+            }
+            for item in customer_assignments
+        ],
+    }
+
+
+@router.patch("/trucks/{truck_id}/lifecycle")
+def update_truck_lifecycle(truck_id: str, payload: TruckLifecycleUpdate, db: Session = Depends(get_db)):
+    truck = db.query(Truck).filter_by(id=truck_id).first()
+    if not truck:
+        raise HTTPException(404, "Truck not found")
+    truck.lifecycle_status = payload.lifecycle_status
+    if payload.lifecycle_status == "UNDER_REPAIR":
+        truck.status = "BREAKDOWN"
+        truck.version += 1
+    elif payload.lifecycle_status in {"READY_TO_LOAD", "REPAIRED"} and truck.status == "BREAKDOWN":
+        truck.status = "IDLE"
+        truck.version += 1
+    db.commit()
+    db.refresh(truck)
+    return truck
+
+
 @router.post("/drivers", status_code=201)
 def create_driver(payload: DriverCreate, db: Session = Depends(get_db)):
+    if payload.truck_id and not db.query(Truck).filter_by(id=payload.truck_id).first():
+        raise HTTPException(404, "Truck not found")
     driver = Driver(**payload.model_dump())
     db.add(driver)
+    db.flush()
+    if driver.truck_id:
+        db.add(TruckDriverAssignment(truck_id=driver.truck_id, driver_id=driver.id))
     db.commit()
     db.refresh(driver)
     return driver
@@ -148,6 +281,43 @@ def create_driver(payload: DriverCreate, db: Session = Depends(get_db)):
 @router.get("/drivers")
 def list_drivers(db: Session = Depends(get_db)):
     return db.query(Driver).all()
+
+
+@router.get("/truck-driver-assignments")
+def list_truck_driver_assignments(truck_id: Optional[str] = None, db: Session = Depends(get_db)):
+    query = db.query(TruckDriverAssignment)
+    if truck_id:
+        query = query.filter_by(truck_id=truck_id)
+    return query.order_by(TruckDriverAssignment.assigned_at.desc()).all()
+
+
+@router.post("/trucks/{truck_id}/drivers", status_code=201)
+def assign_driver_to_truck(truck_id: str, payload: TruckDriverAssignRequest, db: Session = Depends(get_db)):
+    truck = db.query(Truck).filter_by(id=truck_id).first()
+    driver = db.query(Driver).filter_by(id=payload.driver_id).first()
+    if not truck or not driver:
+        raise HTTPException(404, "Truck or driver not found")
+    now = datetime.utcnow()
+    active = db.query(TruckDriverAssignment).filter_by(driver_id=driver.id, status="ACTIVE").all()
+    for previous in active:
+        previous.status = "ENDED"
+        previous.ended_at = now
+    driver.truck_id = truck.id
+    assignment = TruckDriverAssignment(truck_id=truck.id, driver_id=driver.id, assigned_at=now)
+    db.add(assignment)
+    db.commit()
+    db.refresh(assignment)
+    return assignment
+
+
+@router.get("/truck-customer-assignments")
+def list_truck_customer_assignments(truck_id: Optional[str] = None, customer_id: Optional[str] = None, db: Session = Depends(get_db)):
+    query = db.query(TruckCustomerAssignment)
+    if truck_id:
+        query = query.filter_by(truck_id=truck_id)
+    if customer_id:
+        query = query.filter_by(customer_id=customer_id)
+    return query.order_by(TruckCustomerAssignment.assigned_at.desc()).all()
 
 
 @router.post("/customers", status_code=201)

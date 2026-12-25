@@ -28,11 +28,45 @@ class SharedTruckSettings(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
 
+class LogisticsCompany(Base):
+    """Fleet owner/operator that owns trucks offered to the shared-load pool."""
+    __tablename__ = "logistics_companies"
+
+    id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    name = Column(String(255), nullable=False, index=True)
+    registration_no = Column(String(100), nullable=True, unique=True)
+    contact_name = Column(String(255), nullable=True)
+    email = Column(String(255), nullable=True)
+    phone = Column(String(50), nullable=True)
+    address = Column(String(500), nullable=True)
+    status = Column(String(32), default="ONBOARDING", nullable=False, index=True)  # ONBOARDING, ACTIVE, SUSPENDED
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class TruckType(Base):
+    """Reference directory of fleet/equipment configurations."""
+    __tablename__ = "truck_types"
+
+    id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    code = Column(String(64), nullable=False, unique=True, index=True)
+    name = Column(String(128), nullable=False)
+    body_type = Column(String(64), nullable=False)
+    wheel_count = Column(Integer, nullable=True)
+    axle_count = Column(Integer, nullable=True)
+    default_max_weight_kg = Column(Float, nullable=True)
+    default_max_volume_m3 = Column(Float, nullable=True)
+    description = Column(Text, nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
 class Truck(Base):
     __tablename__ = "trucks"
 
     id = Column(String(36), primary_key=True, default=_uuid, index=True)
     reg_no = Column(String(64), nullable=False, unique=True, index=True)
+    logistics_company_id = Column(String(36), ForeignKey("logistics_companies.id", ondelete="RESTRICT"), nullable=True, index=True)
+    truck_type_id = Column(String(36), ForeignKey("truck_types.id", ondelete="SET NULL"), nullable=True, index=True)
     body_type = Column(String(64), nullable=False)  # DRY_VAN, REEFER, FLATBED, BOX_TRUCK, TANKER
     max_weight_kg = Column(Float, nullable=False)
     max_volume_m3 = Column(Float, nullable=False)
@@ -44,6 +78,7 @@ class Truck(Base):
     last_gps_at = Column(DateTime, nullable=True)
     documents_valid = Column(Boolean, default=True, nullable=False)
     status = Column(String(32), default="IDLE", nullable=False, index=True)  # OFFLINE, IDLE, ON_TRIP, BREAKDOWN
+    lifecycle_status = Column(String(32), default="ONBOARDING", nullable=False, index=True)  # ONBOARDING, READY_TO_LOAD, UNDER_REPAIR, REPAIRED
     version = Column(Integer, default=1, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
@@ -60,6 +95,18 @@ class Driver(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class TruckDriverAssignment(Base):
+    """Auditable truck/driver pairing history; Driver.truck_id remains the current shortcut."""
+    __tablename__ = "truck_driver_assignments"
+
+    id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    truck_id = Column(String(36), ForeignKey("trucks.id", ondelete="CASCADE"), nullable=False, index=True)
+    driver_id = Column(String(36), ForeignKey("drivers.id", ondelete="CASCADE"), nullable=False, index=True)
+    status = Column(String(24), default="ACTIVE", nullable=False, index=True)  # ACTIVE, ENDED
+    assigned_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    ended_at = Column(DateTime, nullable=True)
+
+
 class SharedCustomer(Base):
     __tablename__ = "shared_customers"
 
@@ -69,6 +116,19 @@ class SharedCustomer(Base):
     address = Column(String(500), nullable=True)
     gst_no = Column(String(64), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class TruckCustomerAssignment(Base):
+    """Customer/order assignment created when a shared-load offer is accepted."""
+    __tablename__ = "truck_customer_assignments"
+
+    id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    truck_id = Column(String(36), ForeignKey("trucks.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(String(36), ForeignKey("shared_customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    booking_id = Column(String(36), ForeignKey("bookings.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    status = Column(String(24), default="ACTIVE", nullable=False, index=True)  # ACTIVE, COMPLETED, CANCELLED
+    assigned_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    ended_at = Column(DateTime, nullable=True)
 
 
 class Booking(Base):

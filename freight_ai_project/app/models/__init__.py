@@ -19,9 +19,13 @@ from app.models.operations import (
 )
 from app.models.shared_truck import (
     SharedTruckSettings,
+    LogisticsCompany,
+    TruckType,
     Truck,
     Driver,
+    TruckDriverAssignment,
     SharedCustomer,
+    TruckCustomerAssignment,
     Booking,
     Trip,
     Stop,
@@ -34,6 +38,7 @@ __all__ += [
     "CarrierRecord", "LoadRecord", "LoadActivityLog", "LaneRateHistory",
     "CustomerPricingRule", "CommunicationDraft", "AgencySettings", "AgencyUser",
     "LeadCapture", "PilotOnboarding", "CustomerFeedback",
-    "SharedTruckSettings", "Truck", "Driver", "SharedCustomer", "Booking",
+    "SharedTruckSettings", "LogisticsCompany", "TruckType", "Truck", "Driver",
+    "TruckDriverAssignment", "SharedCustomer", "TruckCustomerAssignment", "Booking",
     "Trip", "Stop", "TruckLocation", "Offer",
 ]

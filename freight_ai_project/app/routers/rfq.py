@@ -902,6 +902,8 @@ def send_customer_quote(rfq_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Simulator RFQs are sample data; external quote sending is disabled for them.")
     if rfq.status != "APPROVED":
         raise HTTPException(status_code=409, detail="Approve the quote first using PUT /api/v1/rfq/{rfq_id}/quote.")
+    if rfq.customer_response_status == "SEND_QUEUED":
+        raise HTTPException(status_code=409, detail="This customer quote is already queued for delivery.")
     if not rfq.customer_email or "@" not in rfq.customer_email:
         raise HTTPException(status_code=422, detail="This RFQ has no valid customer email address.")
 
@@ -918,6 +920,22 @@ def send_customer_quote(rfq_id: str, db: Session = Depends(get_db)):
     if not breakdown:
         raise HTTPException(status_code=422, detail="Cannot send quote: origin and destination are required.")
     draft = _customer_quote_email(rfq, breakdown)
+    if settings.EMAIL_CELERY_ENABLED:
+        from email_queue.tasks import send_rfq_quote
+        message_id = f"<rfq-{rfq.id}@freightiq.local>"
+        rfq.customer_response_status = "SEND_QUEUED"
+        db.commit()
+        try:
+            send_rfq_quote.delay(
+                rfq.id, draft["to"], draft["subject"], draft["text"], draft["in_reply_to"],
+                message_id, float(draft["amount"]), breakdown,
+            )
+        except Exception as exc:
+            rfq.customer_response_status = "FAILED"
+            db.commit()
+            raise HTTPException(status_code=503, detail="Email queue is unavailable; quote was not sent") from exc
+        return {"queued": True, "sent": False, "rfq_id": rfq.id, "recipient": draft["to"],
+                "quote_amount": draft["amount"], "currency": rfq.quote_currency, "status": "QUEUED"}
     try:
         send_email([draft["to"]], draft["subject"], draft["text"], in_reply_to=draft["in_reply_to"])
     except MailSendError as exc:

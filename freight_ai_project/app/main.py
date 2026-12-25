@@ -30,7 +30,9 @@ async def lifespan(app: FastAPI):
 
     sync_task = None
     if settings.EMAIL_AUTO_SYNC_ENABLED:
-        if mailbox_credentials_ready():
+        if settings.EMAIL_CELERY_ENABLED:
+            logger.info("Email inbox/reply polling is delegated to the Celery Beat service")
+        elif mailbox_credentials_ready():
             sync_task = asyncio.create_task(email_sync_loop(), name="email-rfq-auto-sync")
             logger.info(
                 "Automatic RFQ email sync enabled for folders %s every %s seconds",

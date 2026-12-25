@@ -1,6 +1,7 @@
 import os
 import base64
 import binascii
+from email.utils import make_msgid
 from datetime import date, datetime, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -134,6 +135,22 @@ def send(payload: SendEmailRequest, db: Session = Depends(get_db)):
             if len(content) > settings.ATTACHMENT_MAX_BYTES:
                 raise HTTPException(413, "Outgoing attachment exceeds configured size limit")
             attachments.append({"filename": item.filename, "mime_type": item.mime_type, "content": content})
+        if settings.EMAIL_CELERY_ENABLED:
+            from email_queue.tasks import send_outbound_email
+            message_id = make_msgid()
+            queued_attachments = [
+                {"filename": item["filename"], "mime_type": item["mime_type"],
+                 "content_base64": base64.b64encode(item["content"]).decode("ascii")}
+                for item in attachments
+            ]
+            try:
+                result = send_outbound_email.delay(
+                    [str(x) for x in payload.to], payload.subject, payload.text, payload.html,
+                    [str(x) for x in payload.cc], [str(x) for x in payload.bcc], queued_attachments, message_id,
+                )
+            except Exception as exc:
+                raise HTTPException(503, "Email queue is unavailable; message was not sent") from exc
+            return {"queued": True, "sent": False, "task_id": result.id, "message_id": message_id}
         receipt = send_email([str(x) for x in payload.to], payload.subject, payload.text, payload.html, [str(x) for x in payload.cc], [str(x) for x in payload.bcc], attachments)
         sent_at = datetime.now(timezone.utc)
         row = EmailRecord(
@@ -159,3 +176,19 @@ def send(payload: SendEmailRequest, db: Session = Depends(get_db)):
     except binascii.Error as exc:
         raise HTTPException(422, "Invalid base64 attachment content") from exc
     except MailSendError as exc: raise HTTPException(502, str(exc)) from exc
+
+
+@router.get("/api/email/tasks/{task_id}", dependencies=[Depends(protect)])
+def email_task_status(task_id: str):
+    """Inspect queued outbound email state without blocking for SMTP delivery."""
+    from email_queue.celery_app import celery_app
+
+    result = celery_app.AsyncResult(task_id)
+    return {
+        "task_id": task_id,
+        "status": result.status,
+        "ready": result.ready(),
+        "successful": result.successful() if result.ready() else None,
+        "result": result.result if result.successful() else None,
+        "error": str(result.result) if result.failed() else None,
+    }

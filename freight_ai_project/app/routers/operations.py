@@ -10,6 +10,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.config import settings
 from app.models.operations import (
     AgencySettings,
     AgencyUser,
@@ -207,6 +208,20 @@ def approve_and_send_draft(draft_id: str, db: Session = Depends(get_db)):
         raise HTTPException(409, "Draft already sent")
     if not draft.recipient_email:
         raise HTTPException(422, "Draft has no recipient_email")
+    if settings.EMAIL_CELERY_ENABLED:
+        from email_queue.tasks import send_communication_draft
+        if draft.status == "QUEUED":
+            raise HTTPException(409, "Draft is already queued for delivery")
+        draft.status = "QUEUED"
+        db.commit()
+        try:
+            send_communication_draft.delay(draft.id)
+        except Exception as exc:
+            draft.status = "APPROVED"
+            db.commit()
+            raise HTTPException(503, "Email queue is unavailable; draft remains approved") from exc
+        db.refresh(draft)
+        return draft
     try:
         send_email([draft.recipient_email], draft.subject, draft.body)
     except MailSendError as exc:
@@ -320,6 +335,19 @@ def retry_failed_quote_deliveries(db: Session = Depends(get_db)):
     for quote in failed:
         rfq = db.query(RFQRecord).filter_by(id=quote.rfq_id).first()
         if not rfq:
+            continue
+        if settings.EMAIL_CELERY_ENABLED:
+            from email_queue.tasks import deliver_quotation
+            quote.status = "QUEUED"
+            db.commit()
+            try:
+                deliver_quotation.delay(quote.id, rfq.id)
+                retried.append({"quotation_id": quote.id, "status": "QUEUED"})
+            except Exception as exc:
+                quote.status = "APPROVED"
+                quote.delivery_error = f"Email queue unavailable: {exc}"[:2000]
+                db.commit()
+                retried.append({"quotation_id": quote.id, "status": "FAILED_TO_QUEUE"})
             continue
         try:
             deliver_approved_quotation(db, quote, rfq)

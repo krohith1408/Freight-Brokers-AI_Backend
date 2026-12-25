@@ -8,7 +8,7 @@ from typing import Iterable, Sequence
 from sqlalchemy.orm import Session
 
 from app.models.shared_truck import (
-    Booking, Driver, Offer, SharedTruckSettings, Stop, Trip, Truck
+    Booking, Driver, LogisticsCompany, Offer, SharedTruckSettings, Stop, Trip, Truck
 )
 
 INCOMPATIBLE_MATERIAL_PAIRS = {
@@ -253,6 +253,14 @@ def find_trucks(db: Session, booking: Booking, now: datetime) -> list[MatchResul
     trucks = db.query(Truck).filter(Truck.status.in_(["IDLE", "ON_TRIP"])).all()
     matches: list[MatchResult] = []
     for t in trucks:
+        # Legacy/shared demo trucks without an owner keep the existing behavior.
+        # Fleet-owned trucks must complete onboarding and be load-ready to dispatch.
+        if t.logistics_company_id and t.lifecycle_status not in {"READY_TO_LOAD", "REPAIRED"}:
+            continue
+        if t.logistics_company_id:
+            company = db.query(LogisticsCompany).filter_by(id=t.logistics_company_id).first()
+            if not company or company.status != "ACTIVE":
+                continue
         if t.id in rejected_truck_ids or t.id in pending_truck_ids:
             continue
         driver = db.query(Driver).filter(Driver.truck_id == t.id).first()

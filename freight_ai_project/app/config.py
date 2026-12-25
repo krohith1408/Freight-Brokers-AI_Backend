@@ -64,7 +64,10 @@ class Settings(BaseSettings):
     EMAIL_SYNC_FOLDERS: str = "INBOX,[Gmail]/Spam"
     EMAIL_LIMIT: int = 100
     EMAIL_AUTO_SYNC_ENABLED: bool = True
+    EMAIL_CELERY_ENABLED: bool = True
     EMAIL_SYNC_INTERVAL_SECONDS: int = 10
+    CELERY_BROKER_URL: str = "amqp://guest:guest@localhost:5672//"
+    CELERY_RESULT_BACKEND: str = "rpc://"
     AUTO_SEND_COMPLETE_RFQ_QUOTES: bool = True
     FETCH_UNREAD_ONLY: bool = False
     DOWNLOAD_ATTACHMENTS: bool = True

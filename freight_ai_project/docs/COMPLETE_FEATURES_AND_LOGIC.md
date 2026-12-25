@@ -30,6 +30,9 @@ Shared Truck Freight (Real-Time Multi-Customer Space Sharing)
 ### A. Shared Truck Freight ([shared_truck.py](file:///home/rohith/FreightProject/freight_brokers_AI_project/app/routers/shared_truck.py))
 Implements the complete multi-customer shared truck backend logic:
 - **Database Tables ([shared_truck.py](file:///home/rohith/FreightProject/freight_brokers_AI_project/app/models/shared_truck.py)):**
+  - Fleet directory and ownership: `logistics_companies`, `truck_types`, and company/type links on `trucks`.
+  - Fleet lifecycle: `trucks.lifecycle_status` supports `ONBOARDING`, `READY_TO_LOAD`, `UNDER_REPAIR`, and `REPAIRED`; dispatch matching only offers company-owned trucks that are ready or repaired.
+  - Assignment history: `truck_driver_assignments` and order-driven `truck_customer_assignments`; accepting an offer creates the truck/customer/booking link, and delivery/cancellation closes it.
   - `shared_truck_settings` (`max_detour_km=30`, `max_empty_pickup_km=50`, `offer_expiry_seconds=60`, `gps_max_age_seconds=300`, `arrival_radius_meters=200`, `search_radius_km=50`, `wait_bonus_per_hour=50`, `avg_speed_kmh=55`)
   - `trucks`, `drivers`, `shared_customers`, `bookings`, `trips`, `stops`, `truck_locations`, and `offers` (enforcing **1 `PENDING` offer per truck & per booking** via partial unique indexes).
 - **Matching Rules ([matching.py](file:///home/rohith/FreightProject/freight_brokers_AI_project/app/services/shared_truck/matching.py)):**
@@ -48,7 +51,14 @@ Implements the complete multi-customer shared truck backend logic:
 |---|---|---|
 | `GET` / `PATCH` | `/api/v1/shared/settings` | View or update configurable limits |
 | `POST` / `GET` | `/api/v1/shared/trucks` | Create / list trucks |
+| `GET` | `/api/v1/shared/trucks/{truck_id}` | Truck, logistics company, truck type, driver history, and customer/order assignments |
+| `PATCH` | `/api/v1/shared/trucks/{truck_id}/lifecycle` | Update onboarding, load-ready, repair, or repaired status |
+| `POST` / `GET` | `/api/v1/shared/logistics-companies` | Create / list logistics companies |
+| `PATCH` | `/api/v1/shared/logistics-companies/{company_id}/status` | Complete company onboarding, activate, or suspend dispatch |
+| `POST` / `GET` | `/api/v1/shared/truck-types` | Manage truck/equipment directory, including wheel and axle counts |
 | `POST` / `GET` | `/api/v1/shared/drivers` | Create / list drivers |
+| `POST` / `GET` | `/api/v1/shared/trucks/{truck_id}/drivers`, `/api/v1/shared/truck-driver-assignments` | Assign drivers and inspect assignment history |
+| `GET` | `/api/v1/shared/truck-customer-assignments` | Inspect customer/order assignments created by accepted shared-load offers |
 | `POST` / `GET` | `/api/v1/shared/customers` | Create / list shared-truck customers |
 | `POST` | `/api/v1/shared/bookings` | Create booking and start matching |
 | `GET` | `/api/v1/shared/bookings/{booking_id}` | Status, live truck location, and ETA |
