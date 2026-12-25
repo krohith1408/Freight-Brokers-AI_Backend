@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -111,16 +111,22 @@ class SettingsUpdate(BaseModel):
 
 class BookingCreate(BaseModel):
     customer_id: str
-    pickup_lat: float
-    pickup_lng: float
-    drop_lat: float
-    drop_lng: float
-    weight_kg: float
-    volume_m3: float
+    pickup_lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    pickup_lng: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    drop_lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    drop_lng: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    weight_kg: float = Field(gt=0, allow_inf_nan=False)
+    volume_m3: float = Field(gt=0, allow_inf_nan=False)
     material_type: str = "GENERAL"
-    price: float
+    price: float = Field(gt=0, allow_inf_nan=False)
     ready_at: datetime
     deliver_by: datetime
+
+    @model_validator(mode="after")
+    def delivery_after_ready(self):
+        if self.deliver_by <= self.ready_at:
+            raise ValueError("deliver_by must be after ready_at")
+        return self
 
 
 class TripCreate(BaseModel):
