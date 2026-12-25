@@ -36,11 +36,18 @@ def send_stop_otp(phone: str, event: str, otp: str) -> bool:
     return True
 
 
-def send_booking_stop_otps(phone: str, pickup_otp: str, drop_otp: str) -> bool:
-    """Send pickup and delivery codes only to the booking customer's phone."""
+def _send_customer_stop_otp(phone: str, event: str, otp: str) -> bool:
     if not phone or not phone.strip():
         logger.warning("Shared truck OTP delivery skipped because customer phone is missing")
         return False
-    pickup_sent = send_stop_otp(phone, "pickup", pickup_otp)
-    drop_sent = send_stop_otp(phone, "delivery", drop_otp)
-    return pickup_sent and drop_sent
+    return send_stop_otp(phone, event, otp)
+
+
+def send_customer_pickup_otp(phone: str, otp: str) -> bool:
+    """Deliver only the pickup code to the customer at pickup arrival."""
+    return _send_customer_stop_otp(phone, "pickup", otp)
+
+
+def send_customer_delivery_otp(phone: str, otp: str) -> bool:
+    """Deliver only the drop code to the receiving customer at delivery arrival."""
+    return _send_customer_stop_otp(phone, "delivery", otp)

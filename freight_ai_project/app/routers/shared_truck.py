@@ -14,7 +14,7 @@ from app.models.shared_truck import (
 )
 from app.auth import authenticate_dependency
 from app.services.shared_truck.matching import get_settings
-from app.services.shared_truck.notifications import send_booking_stop_otps
+from app.services.shared_truck.notifications import send_customer_delivery_otp, send_customer_pickup_otp
 from app.services.shared_truck.operations import (
     OfferExpiredError,
     OfferStaleError,
@@ -76,6 +76,24 @@ def _check_customer_owner(db: Session, customer_id: str, identity: dict) -> Shar
 
 def _check_booking_owner(db: Session, booking: Booking, identity: dict) -> None:
     _check_customer_owner(db, booking.customer_id, identity)
+
+
+def _driver_for_identity(db: Session, identity: dict) -> Driver:
+    email = (identity.get("email") or "").strip().casefold()
+    driver = db.query(Driver).filter(func.lower(func.trim(Driver.email)) == email).first() if email else None
+    if driver is None:
+        raise HTTPException(403, "No driver profile is linked to this login")
+    return driver
+
+
+def _check_driver_assigned_to_truck(db: Session, truck_id: str, identity: dict) -> Driver:
+    driver = _driver_for_identity(db, identity)
+    active_assignment = db.query(TruckDriverAssignment).filter_by(
+        driver_id=driver.id, truck_id=truck_id, status="ACTIVE"
+    ).first()
+    if driver.truck_id != truck_id and active_assignment is None:
+        raise HTTPException(403, "This truck is not assigned to the authenticated driver")
+    return driver
 
 
 class TruckCreate(BaseModel):
@@ -349,9 +367,8 @@ def list_trip_stops(
         raise HTTPException(404, "Trip not found")
     role = (identity.get("role") or "").upper()
     if role == "DRIVER":
-        email = (identity.get("email") or "").strip().casefold()
-        driver = db.query(Driver).filter(func.lower(func.trim(Driver.email)) == email).first() if email else None
-        if driver is None or trip.driver_id != driver.id:
+        driver = _driver_for_identity(db, identity)
+        if trip.driver_id != driver.id:
             raise HTTPException(403, "This trip is not assigned to the authenticated driver")
     elif role not in {"ADMIN", "BROKER"}:
         raise HTTPException(403, "This user role cannot view trip stops")
@@ -456,7 +473,6 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db), identi
     match_res = match_and_offer_booking(db, booking)
     db.commit()
     db.refresh(booking)
-    send_booking_stop_otps(customer.phone, booking.pickup_otp, booking.drop_otp)
     return {"booking": _booking_view(booking), "matching": match_res}
 
 
@@ -518,11 +534,30 @@ def start_trip(payload: TripCreate, db: Session = Depends(get_db), identity: dic
     return trip
 
 
-@router.post("/trucks/{truck_id}/location", dependencies=[Depends(_require_broker)])
+@router.post("/trucks/{truck_id}/location", dependencies=[Depends(require_role("ADMIN", "BROKER", "DRIVER"))])
 def post_truck_location(truck_id: str, payload: LocationUpdate, db: Session = Depends(get_db), identity: dict = Depends(authenticate_dependency)):
     try:
-        _check_truck_owner(db, truck_id, identity)
-        return update_truck_location(db, truck_id, payload.lat, payload.lng, payload.speed)
+        role = (identity.get("role") or "").upper()
+        if role == "DRIVER":
+            _check_driver_assigned_to_truck(db, truck_id, identity)
+        else:
+            _check_truck_owner(db, truck_id, identity)
+        result = update_truck_location(db, truck_id, payload.lat, payload.lng, payload.speed)
+        notifications = []
+        for stop_id in result.get("arrived_stops", []):
+            stop = db.query(Stop).filter_by(id=stop_id).first()
+            booking = db.query(Booking).filter_by(id=stop.booking_id).first() if stop and stop.booking_id else None
+            customer = db.query(SharedCustomer).filter_by(id=booking.customer_id).first() if booking else None
+            if not stop or not booking or not customer:
+                continue
+            if stop.type == "PICKUP":
+                sent = send_customer_pickup_otp(customer.phone, booking.pickup_otp)
+                notifications.append({"stop_id": stop.id, "event": "pickup", "sent": sent})
+            elif stop.type == "DROP":
+                sent = send_customer_delivery_otp(customer.phone, booking.drop_otp)
+                notifications.append({"stop_id": stop.id, "event": "delivery", "sent": sent})
+        result["customer_otp_notifications"] = notifications
+        return result
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -562,7 +597,7 @@ def reject_offer_route(offer_id: str, db: Session = Depends(get_db), identity: d
         raise HTTPException(400, str(exc)) from exc
 
 
-@router.post("/stops/{stop_id}/complete", dependencies=[Depends(_require_broker)])
+@router.post("/stops/{stop_id}/complete", dependencies=[Depends(require_role("ADMIN", "BROKER", "DRIVER"))])
 def complete_stop_route(stop_id: str, payload: StopCompleteRequest, db: Session = Depends(get_db), identity: dict = Depends(authenticate_dependency)):
     try:
         stop = db.query(Stop).filter_by(id=stop_id).first()
@@ -571,7 +606,12 @@ def complete_stop_route(stop_id: str, payload: StopCompleteRequest, db: Session 
         trip = db.query(Trip).filter_by(id=stop.trip_id).first()
         if trip is None:
             raise HTTPException(404, "Trip not found")
-        _check_truck_owner(db, trip.truck_id, identity)
+        if (identity.get("role") or "").upper() == "DRIVER":
+            driver = _driver_for_identity(db, identity)
+            if trip.driver_id != driver.id:
+                raise HTTPException(403, "This stop is not assigned to the authenticated driver")
+        else:
+            _check_truck_owner(db, trip.truck_id, identity)
         return complete_stop(db, stop_id, payload.otp, payload.photo_url, payload.actual_weight_kg)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc

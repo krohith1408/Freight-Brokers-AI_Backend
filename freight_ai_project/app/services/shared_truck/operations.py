@@ -259,10 +259,16 @@ def update_truck_location(
             .order_by(Stop.seq.asc())
             .all()
         )
-        for s in pending_stops:
-            if s.status == "PENDING" and (distance_km(lat, lng, s.lat, s.lng) * 1000.0) <= cfg.arrival_radius_meters:
-                s.status = "ARRIVED"
-                arrived_stops.append(s.id)
+        # Only announce arrival at the next stop. Marking several nearby stops
+        # at once could expose a delivery OTP before the route reaches it.
+        next_stop = pending_stops[0] if pending_stops else None
+        if (
+            next_stop is not None
+            and next_stop.status == "PENDING"
+            and (distance_km(lat, lng, next_stop.lat, next_stop.lng) * 1000.0) <= cfg.arrival_radius_meters
+        ):
+            next_stop.status = "ARRIVED"
+            arrived_stops.append(next_stop.id)
         late_warnings = _recalculate_etas(truck, pending_stops, now, cfg.avg_speed_kmh)
 
     db.commit()
