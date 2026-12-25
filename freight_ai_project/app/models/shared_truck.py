@@ -38,6 +38,7 @@ class LogisticsCompany(Base):
     __tablename__ = "logistics_companies"
 
     id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    owner_user_id = Column(String(36), ForeignKey("agency_users.id", ondelete="SET NULL"), nullable=True, index=True)
     name = Column(String(255), nullable=False, index=True)
     registration_no = Column(String(100), nullable=True, unique=True)
     contact_name = Column(String(255), nullable=True)
@@ -92,6 +93,7 @@ class Driver(Base):
     __tablename__ = "drivers"
 
     id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    owner_user_id = Column(String(36), ForeignKey("agency_users.id", ondelete="SET NULL"), nullable=True, index=True)
     name = Column(String(255), nullable=False)
     phone = Column(String(50), nullable=False)
     licence_no = Column(String(100), nullable=False)
@@ -117,6 +119,7 @@ class SharedCustomer(Base):
     __tablename__ = "shared_customers"
 
     id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    owner_user_id = Column(String(36), ForeignKey("agency_users.id", ondelete="SET NULL"), nullable=True, index=True)
     name = Column(String(255), nullable=False)
     phone = Column(String(50), nullable=False)
     address = Column(String(500), nullable=True)
