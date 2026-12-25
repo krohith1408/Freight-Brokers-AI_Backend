@@ -62,6 +62,33 @@ def distance_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def distance_to_segment_km(
+    point_lat: float,
+    point_lng: float,
+    start_lat: float,
+    start_lng: float,
+    end_lat: float,
+    end_lng: float,
+) -> float:
+    """Approximate shortest great-circle distance from a point to a route leg."""
+    earth_radius_km = 6371.0
+    ref_lat = math.radians(point_lat)
+    scale_x = earth_radius_km * math.cos(ref_lat)
+    scale_y = earth_radius_km
+
+    def project(lat: float, lng: float) -> tuple[float, float]:
+        return scale_x * math.radians(lng - point_lng), scale_y * math.radians(lat - point_lat)
+
+    ax, ay = project(start_lat, start_lng)
+    bx, by = project(end_lat, end_lng)
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom == 0:
+        return math.hypot(ax, ay)
+    fraction = max(0.0, min(1.0, -(ax * dx + ay * dy) / denom))
+    return math.hypot(ax + fraction * dx, ay + fraction * dy)
+
+
 def travel_timedelta(lat1: float, lng1: float, lat2: float, lng2: float, avg_speed_kmh: float = 55.0) -> timedelta:
     km = distance_km(lat1, lng1, lat2, lng2)
     hours = km / max(avg_speed_kmh, 1.0)
@@ -271,9 +298,21 @@ def find_trucks(db: Session, booking: Booking, now: datetime) -> list[MatchResul
         if not compatible(t, booking, materials, driver, now, cfg):
             continue
         stops = get_truck_active_stops(db, t.id)
-        near_truck = distance_km(t.current_lat, t.current_lng, booking.pickup_lat, booking.pickup_lng) <= cfg.search_radius_km
-        near_stop = any(distance_km(s.lat, s.lng, booking.pickup_lat, booking.pickup_lng) <= cfg.search_radius_km for s in stops)
-        if not (near_truck or near_stop):
+        route_points = [(float(t.current_lat), float(t.current_lng))]
+        route_points.extend((float(stop.lat), float(stop.lng)) for stop in stops)
+        near_route = len(route_points) == 1 and distance_km(
+            booking.pickup_lat, booking.pickup_lng, *route_points[0]
+        ) <= cfg.search_radius_km
+        near_route = near_route or any(
+            distance_to_segment_km(
+                booking.pickup_lat,
+                booking.pickup_lng,
+                *route_points[index],
+                *route_points[index + 1],
+            ) <= cfg.search_radius_km
+            for index in range(len(route_points) - 1)
+        )
+        if not near_route:
             continue
         m = best_insertion(t, stops, booking, now, cfg)
         if m:
