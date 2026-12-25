@@ -380,6 +380,9 @@ def complete_stop(
     stop.status = "DONE"
     stop.proof_photo = photo_url
 
+    # This session uses autoflush=False; persist the status change before asking
+    # the database whether any active stops remain on the trip.
+    db.flush()
     remaining = db.query(Stop).filter(Stop.trip_id == trip.id, Stop.status.in_(["PENDING", "ARRIVED"])).count()
     if remaining == 0:
         trip.status = "COMPLETED"
