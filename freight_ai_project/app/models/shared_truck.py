@@ -1,5 +1,6 @@
 """Database models for Shared Truck Freight: Backend Logic (PDF Sections 1, 2, 3, 7)."""
 import uuid
+import secrets
 from datetime import datetime
 from sqlalchemy import (
     Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, text
@@ -11,6 +12,10 @@ from app.database import Base
 
 def _uuid() -> str:
     return str(uuid.uuid4())
+
+
+def _otp() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
 
 
 class SharedTruckSettings(Base):
@@ -148,8 +153,8 @@ class Booking(Base):
     deliver_by = Column(DateTime, nullable=False)
     status = Column(String(32), default="NEW", nullable=False, index=True)  # NEW, WAITING, OFFERED, ASSIGNED, PICKED_UP, DELIVERED, CANCELLED, EXPIRED
     truck_id = Column(String(36), ForeignKey("trucks.id", ondelete="SET NULL"), nullable=True, index=True)
-    pickup_otp = Column(String(16), default="1234", nullable=False)
-    drop_otp = Column(String(16), default="5678", nullable=False)
+    pickup_otp = Column(String(16), default=_otp, nullable=False)
+    drop_otp = Column(String(16), default=_otp, nullable=False)
     actual_weight_kg = Column(Float, nullable=True)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

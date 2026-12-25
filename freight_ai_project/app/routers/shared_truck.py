@@ -12,6 +12,7 @@ from app.models.shared_truck import (
     Stop, Trip, Truck, TruckCustomerAssignment, TruckDriverAssignment, TruckType
 )
 from app.services.shared_truck.matching import get_settings
+from app.services.shared_truck.notifications import send_booking_stop_otps
 from app.services.shared_truck.operations import (
     OfferExpiredError,
     OfferStaleError,
@@ -339,7 +340,8 @@ def list_shared_customers(db: Session = Depends(get_db)):
 
 @router.post("/bookings", status_code=201, dependencies=[Depends(_require_broker)])
 def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
-    if not db.query(SharedCustomer).filter_by(id=payload.customer_id).first():
+    customer = db.query(SharedCustomer).filter_by(id=payload.customer_id).first()
+    if not customer:
         raise HTTPException(404, "Customer not found")
     booking = Booking(**payload.model_dump(), status="NEW")
     db.add(booking)
@@ -347,7 +349,17 @@ def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
     match_res = match_and_offer_booking(db, booking)
     db.commit()
     db.refresh(booking)
-    return {"booking": booking, "matching": match_res}
+    send_booking_stop_otps(customer.phone, booking.pickup_otp, booking.drop_otp)
+    return {"booking": _booking_view(booking), "matching": match_res}
+
+
+def _booking_view(booking: Booking) -> dict:
+    """Serialize a booking without exposing its private stop verification codes."""
+    return {
+        column.name: getattr(booking, column.name)
+        for column in Booking.__table__.columns
+        if column.name not in {"pickup_otp", "drop_otp"}
+    }
 
 
 @router.get("/bookings/{booking_id}")
@@ -358,7 +370,7 @@ def get_booking_status(booking_id: str, db: Session = Depends(get_db)):
     truck = db.query(Truck).filter_by(id=booking.truck_id).first() if booking.truck_id else None
     drop_stop = db.query(Stop).filter(Stop.booking_id == booking.id, Stop.type == "DROP").first()
     return {
-        "booking": booking,
+        "booking": _booking_view(booking),
         "truck_location": {"lat": truck.current_lat, "lng": truck.current_lng, "last_gps_at": truck.last_gps_at} if truck else None,
         "eta": drop_stop.eta if drop_stop else None,
     }

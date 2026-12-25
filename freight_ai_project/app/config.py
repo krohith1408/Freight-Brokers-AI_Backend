@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     EMAIL_AUTO_SYNC_ENABLED: bool = True
     EMAIL_CELERY_ENABLED: bool = True
     EMAIL_SYNC_INTERVAL_SECONDS: int = 10
+    SHARED_TRUCK_SMS_ACCOUNT_SID: str = ""
+    SHARED_TRUCK_SMS_AUTH_TOKEN: str = ""
+    SHARED_TRUCK_SMS_FROM: str = ""
     CELERY_BROKER_URL: str = "amqp://guest:guest@localhost:5672//"
     CELERY_RESULT_BACKEND: str = "rpc://"
     # Quotes remain drafts until a broker explicitly approves and sends them.
