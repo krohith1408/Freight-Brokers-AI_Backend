@@ -5,6 +5,10 @@ __pycache__/
 *.db
 uploads/*
 !uploads/.gitkeep
+freight_ai_project/uploads/*
+!freight_ai_project/uploads/.gitkeep
 .env
+freight_ai_project/.env
 venv/
 extracted_data/attachments/
+freight_ai_project/extracted_data/attachments/
