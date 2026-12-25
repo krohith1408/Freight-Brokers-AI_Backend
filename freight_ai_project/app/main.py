@@ -1,7 +1,8 @@
 from contextlib import asynccontextmanager
 import asyncio
 import logging
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
@@ -19,13 +20,14 @@ import email_extractor.models  # register email tables with SQLAlchemy metadata
 from email_extractor.services.background_sync import email_sync_loop, mailbox_credentials_ready
 from app.database import SessionLocal
 from app.services.retention import purge_expired_data
+from app.auth import authenticate_headers
 
 logger = logging.getLogger(__name__)
 
 
 def _run_retention_once():
     with SessionLocal() as db:
-        return purge_expired_data(db)
+        return purge_expired_data(db, dry_run=False)
 
 
 async def _retention_loop():
@@ -47,7 +49,10 @@ async def lifespan(app: FastAPI):
         logger.warning("Could not auto-create database tables: %s", e)
 
     sync_task = None
-    retention_task = asyncio.create_task(_retention_loop(), name="data-retention-cleanup")
+    retention_task = (
+        asyncio.create_task(_retention_loop(), name="data-retention-cleanup")
+        if settings.DATA_RETENTION_ENABLED else None
+    )
     if settings.EMAIL_AUTO_SYNC_ENABLED:
         if settings.EMAIL_CELERY_ENABLED:
             logger.info("Email inbox/reply polling is delegated to the Celery Beat service")
@@ -71,11 +76,12 @@ async def lifespan(app: FastAPI):
                 await sync_task
             except asyncio.CancelledError:
                 pass
-        retention_task.cancel()
-        try:
-            await retention_task
-        except asyncio.CancelledError:
-            pass
+        if retention_task is not None:
+            retention_task.cancel()
+            try:
+                await retention_task
+            except asyncio.CancelledError:
+                pass
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -93,6 +99,41 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+_PUBLIC_ROUTES = {
+    "/health", "/api/health", "/api/v1/leads", "/api/v1/trial-terms",
+    "/api/v1/tools/roi-calculator", "/api/v1/tools/rfq-checklist",
+    "/api/v1/tools/rfq-checklist.txt", "/api/v1/demo/run-synthetic",
+    "/docs", "/redoc", "/openapi.json",
+}
+
+
+class AuthenticationMiddleware:
+    """Pure ASGI auth middleware avoids buffering request/response bodies."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive=receive)
+        if request.method == "OPTIONS" or request.url.path in _PUBLIC_ROUTES:
+            await self.app(scope, receive, send)
+            return
+        identity = authenticate_headers(request.headers)
+        if identity is None:
+            response = JSONResponse(
+                {"detail": "A valid API key or user bearer token is required"}, status_code=401
+            )
+            await response(scope, receive, send)
+            return
+        scope.setdefault("state", {})["identity"] = identity
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(AuthenticationMiddleware)
 
 # CORS middleware
 app.add_middleware(

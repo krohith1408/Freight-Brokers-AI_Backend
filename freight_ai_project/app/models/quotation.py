@@ -36,6 +36,7 @@ class QuotationCalculation(Base):
     currency = Column(String(3), nullable=False, default="USD")
     broker_notes = Column(Text, nullable=True)
     automatic_send = Column(Boolean, nullable=False, default=False)
+    approval_hash = Column(String(64), nullable=True, index=True)
     outbound_message_id = Column(String(998), nullable=True)
     delivery_error = Column(Text, nullable=True)
     calculated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)

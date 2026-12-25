@@ -104,6 +104,7 @@ class RFQRecord(Base):
     customer_response_status = Column(String(32), default="NOT_SENT", nullable=False, index=True)
     customer_reply_email_id = Column(String(36), ForeignKey("emails.id", ondelete="SET NULL"), nullable=True)
     customer_replied_at = Column(DateTime(timezone=True), nullable=True)
+    closed_at = Column(DateTime(timezone=True), nullable=True, index=True)
     broker_notes = Column(Text, nullable=True)
 
     # Timestamps

@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     DEFAULT_QUOTE_EXPIRY_HOURS: int = 48
     BROKER_EMAIL_SIGNATURE: str = "Freight Quotes Team"
     BROKER_NOTIFICATION_EMAIL: str = ""
+    DATA_RETENTION_ENABLED: bool = False
     ESTIMATED_AI_COST_PER_QUOTE_USD: float = 0.01
 
     # Shared inbox settings. Use an app password where the provider requires one.

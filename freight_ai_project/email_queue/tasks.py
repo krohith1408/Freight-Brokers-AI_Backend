@@ -100,6 +100,25 @@ def send_rfq_quote(self, rfq_id, recipient, subject, body, in_reply_to, message_
             return {"sent": True, "already_sent": True}
         if rfq.customer_response_status not in {"SEND_QUEUED", "NOT_SENT", "FAILED"}:
             return {"sent": False, "reason": "rfq_not_queued", "status": rfq.customer_response_status}
+        from app.services.quotation_automation import quote_approval_hash
+        approved_hash = (rfq.quote_breakdown or {}).get("approval_hash")
+        expected_hash = quote_approval_hash(rfq, amount, breakdown.get("carrier_cost_total"))
+        if rfq.status != "APPROVED" or not approved_hash or approved_hash != expected_hash:
+            rfq.customer_response_status = "NOT_SENT"
+            rfq.status = "PENDING_REVIEW"
+            db.commit()
+            return {"sent": False, "reason": "rfq_changed_after_approval"}
+        valid_until = (((rfq.quote_breakdown or {}).get("pricing_recommendations") or {}).get("valid_until"))
+        if valid_until:
+            try:
+                expires = datetime.strptime(valid_until, "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                expires = datetime.min.replace(tzinfo=timezone.utc)
+            if expires <= datetime.now(timezone.utc):
+                rfq.customer_response_status = "NOT_SENT"
+                rfq.status = "PENDING_REVIEW"
+                db.commit()
+                return {"sent": False, "reason": "rfq_quote_expired"}
         try:
             receipt = send_email([recipient], subject, body, in_reply_to=in_reply_to, message_id=message_id)
         except MailSendError as exc:

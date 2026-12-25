@@ -1,7 +1,10 @@
 """Automatic RFQ quote creation, delivery, and customer reply tracking."""
 import re
+import hashlib
+import hmac
+import json
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -30,6 +33,53 @@ def _audit(db: Session, quotation: QuotationCalculation, action: str, details=No
         details=details or {},
         actor="automatic-email-pipeline",
     ))
+
+
+def quote_approval_hash(rfq: RFQRecord, amount, carrier_cost=None) -> str:
+    fields = (
+        "customer_email", "customer_name", "origin_city", "origin_state", "origin_zip", "origin_raw",
+        "destination_city", "destination_state", "destination_zip", "destination_raw", "pickup_date",
+        "delivery_date", "equipment_type", "commodity", "item_transport", "weight_lbs", "weight",
+        "pallet_count", "dimensions", "special_requirements",
+    )
+    snapshot = {name: getattr(rfq, name, None) for name in fields}
+    snapshot["amount"] = str(Decimal(str(amount)).quantize(Decimal("0.01")))
+    snapshot["carrier_cost"] = str(Decimal(str(carrier_cost)).quantize(Decimal("0.01"))) if carrier_cost is not None else None
+    canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def quote_expired(quotation: QuotationCalculation, *, now: datetime | None = None) -> bool:
+    raw = ((quotation.result or {}).get("pricing") or {}).get("valid_until")
+    if not raw:
+        return False
+    try:
+        expires = datetime.strptime(raw, "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return True
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return expires <= now
+
+
+def missing_approval_fields(rfq: RFQRecord) -> list[str]:
+    missing = []
+    if not rfq.customer_email or not VALID_EMAIL.fullmatch(rfq.customer_email.strip()):
+        missing.append("customer_email")
+    if not (rfq.origin_zip or (rfq.origin_city and rfq.origin_state) or rfq.origin_raw or rfq.from_address):
+        missing.append("origin")
+    if not (rfq.destination_zip or (rfq.destination_city and rfq.destination_state) or rfq.destination_raw or rfq.to_address):
+        missing.append("destination")
+    if not rfq.pickup_date:
+        missing.append("pickup_date")
+    if not rfq.equipment_type:
+        missing.append("equipment_type")
+    if not (rfq.commodity or rfq.item_transport):
+        missing.append("commodity")
+    if not (rfq.weight_lbs or rfq.weight) or float(rfq.weight_lbs or rfq.weight or 0) <= 0:
+        missing.append("weight_lbs")
+    return missing
 
 
 def detect_duplicate_rfq(db: Session, rfq: RFQRecord) -> str | None:
@@ -187,8 +237,9 @@ def create_inbox_quotation(
         cost = Decimal(str(carrier_cost))
         markup_target = cost * (Decimal("1") + Decimal(str(customer_rule.default_markup_percent)) / Decimal("100"))
         margin_floor = cost / (Decimal("1") - Decimal(str(min_margin)) / Decimal("100"))
-        final_target = max(markup_target, margin_floor).quantize(Decimal("0.01"))
+        final_target = max(markup_target, margin_floor).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
         pricing["recommended_quote"] = float(final_target)
+        pricing["quote_amount"] = float(final_target)
         pricing["customer_markup_percent"] = customer_rule.default_markup_percent
         pricing["pricing_source"] = "customer_rule_markup_and_margin_floor"
     elif imported_rate:
@@ -283,6 +334,11 @@ def deliver_approved_quotation(
         raise MailSendError("Quotation is not approved for delivery")
     if quote.automatic_send:
         raise MailSendError("Automatic quote delivery is disabled; approve the quote through broker review first")
+    if quote_expired(quote):
+        raise MailSendError("Quotation has expired; recalculate it and obtain broker approval again")
+    expected_hash = quote_approval_hash(rfq, quote.approved_amount, quote.carrier_cost_amount)
+    if not quote.approval_hash or not hmac.compare_digest(quote.approval_hash, expected_hash):
+        raise MailSendError("Quotation details changed after approval; review and approve it again")
     if rfq.source_type == "SIMULATOR":
         email = (rfq.customer_email or "").strip().casefold()
         source = rfq.source_email
@@ -371,11 +427,15 @@ def classify_customer_response(subject: str | None, body: str | None) -> tuple[s
     text = f"{subject or ''}\n{_reply_text(body)}".casefold()
     declined = re.search(
         r"\b(?:we\s+)?(?:decline|reject|pass on|will not accept|won't accept|cannot accept|can't accept|not interested)\b"
+        r"|\b(?:we\s+)?(?:do not|don't|did not|didn't|cannot|can't|can not)\s+(?:accept|approve|confirm|book|proceed)\b"
+        r"|\bnot\s+(?:accepted|approved|confirmed|booked|proceeding)\b"
         r"|\b(?:too expensive|too high|price is high|cancel the quote|no thanks|no thank you)\b",
         text,
     )
     if declined:
         return "DECLINED", ""
+    if "?" in text and re.search(r"\b(?:accept|approve|confirm|book|proceed)\b", text):
+        return "REPLY_RECEIVED", ""
     accepted = re.search(
         r"\b(?:we\s+)?(?:accept|accepted|approve|approved|confirm|confirmed)\b"
         r"|\b(?:ok|okay|sounds good|looks good|that works|please proceed|go ahead|book it|we'll take it|we will take it|works for us|move forward)\b",
@@ -444,6 +504,7 @@ def record_quote_thread_reply(db: Session, account: str, folder: str, uid: str, 
     db.add(record)
     db.flush()
     rfq.customer_response_status = status_value
+    rfq.closed_at = received_at if status_value in {"ACCEPTED", "DECLINED"} else None
     rfq.customer_reply_email_id = record.id
     rfq.customer_replied_at = received_at
     matched_result = dict(matched.result or {})

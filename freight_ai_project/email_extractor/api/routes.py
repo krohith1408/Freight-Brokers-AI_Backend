@@ -4,7 +4,7 @@ import binascii
 from email.utils import make_msgid
 from datetime import date, datetime, timezone
 from pathlib import Path
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload
 from app.config import settings
@@ -20,13 +20,10 @@ router = APIRouter(tags=["Email"])
 def email_api_health():
     return {"status": "healthy", "service": "email-extractor"}
 
-def protect(x_api_key: str | None = Header(default=None)):
-    if not settings.API_SECRET_KEY:
-        raise HTTPException(503, "Set API_SECRET_KEY before using email endpoints")
-    if not x_api_key:
-        raise HTTPException(401, "X-API-Key header is required")
-    if not __import__("hmac").compare_digest(x_api_key.strip(), settings.API_SECRET_KEY.strip()):
-        raise HTTPException(401, "Invalid X-API-Key")
+def protect(request: Request):
+    """Require the app's shared service credential or a per-user bearer token."""
+    from app.auth import authenticate_dependency
+    return authenticate_dependency(request)
 
 def _view(row):
     return EmailView(id=row.id, account_email=row.account_email, uid=row.uid, message_id=row.message_id,
@@ -183,12 +180,17 @@ def email_task_status(task_id: str):
     """Inspect queued outbound email state without blocking for SMTP delivery."""
     from email_queue.celery_app import celery_app
 
-    result = celery_app.AsyncResult(task_id)
-    return {
-        "task_id": task_id,
-        "status": result.status,
-        "ready": result.ready(),
-        "successful": result.successful() if result.ready() else None,
-        "result": result.result if result.successful() else None,
-        "error": str(result.result) if result.failed() else None,
-    }
+    try:
+        result = celery_app.AsyncResult(task_id)
+        ready = result.ready()
+        successful = result.successful() if ready else None
+        return {
+            "task_id": task_id,
+            "status": result.status,
+            "ready": ready,
+            "successful": successful,
+            "result": result.result if successful else None,
+            "error": str(result.result) if ready and result.failed() else None,
+        }
+    except Exception as exc:
+        raise HTTPException(503, "Email queue status is unavailable") from exc

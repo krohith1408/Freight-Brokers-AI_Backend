@@ -1,10 +1,11 @@
 """MVP Operations routes: Rate CSV import, Customer Rules, Exceptions, Drafts, RBAC, Retention, and CSV Export."""
 import csv
+import math
 from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -26,8 +27,9 @@ from app.models.rfq import RFQRecord
 from app.services.quotation_automation import deliver_approved_quotation
 from email_extractor.services.smtp_service import MailSendError, send_email
 from email_extractor.api.routes import protect
+from app.auth import issue_user_token, require_role
 
-router = APIRouter(prefix="/api/v1", tags=["Operations & Platform"])
+router = APIRouter(prefix="/api/v1", tags=["Operations & Platform"], dependencies=[Depends(protect)])
 
 
 class CustomerRuleUpsert(BaseModel):
@@ -78,36 +80,67 @@ class CustomerContactUpsert(BaseModel):
     is_primary: bool = False
 
 
-def _require_admin(x_user_role: Optional[str] = Header(default=None, alias="X-User-Role")):
-    if not x_user_role or x_user_role.strip().upper() != "ADMIN":
-        raise HTTPException(403, "Admin role required for this action")
+_require_admin = require_role("ADMIN")
+_require_broker = require_role("ADMIN", "BROKER")
 
 
-@router.post("/rates/import-csv")
+@router.post("/rates/import-csv", dependencies=[Depends(_require_broker)])
 async def import_lane_rates_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """FR-014: Import and validate broker historical lane rates CSV."""
     content = (await file.read()).decode("utf-8", errors="replace")
     reader = csv.DictReader(StringIO(content))
     imported = 0
     errors = []
+    seen = set()
     for idx, row in enumerate(reader, start=2):
         try:
             equipment = (row.get("equipment_type") or "").strip()
             carrier_cost = float(row["carrier_cost"])
             customer_rate = float(row["customer_rate"])
-            if not equipment or carrier_cost <= 0 or customer_rate <= 0:
+            if not math.isfinite(carrier_cost) or not math.isfinite(customer_rate) or not equipment or carrier_cost <= 0 or customer_rate <= 0:
                 raise ValueError("equipment_type, carrier_cost > 0, and customer_rate > 0 are required")
+            origin_zip = (row.get("origin_zip") or "").strip() or None
+            destination_zip = (row.get("destination_zip") or "").strip() or None
+            origin_city = (row.get("origin_city") or "").strip() or None
+            origin_state = (row.get("origin_state") or "").strip() or None
+            destination_city = (row.get("destination_city") or "").strip() or None
+            destination_state = (row.get("destination_state") or "").strip() or None
+            if not ((origin_zip and destination_zip) or (origin_city and origin_state and destination_city and destination_state)):
+                raise ValueError("A complete origin and destination lane is required")
+            effective_date = (row.get("effective_date") or "").strip() or None
+            if effective_date:
+                effective_date = date.fromisoformat(effective_date).isoformat()
+            lane_key = (
+                origin_zip, destination_zip, (origin_city or "").casefold(), (origin_state or "").casefold(),
+                (destination_city or "").casefold(), (destination_state or "").casefold(),
+                equipment.casefold().replace(" ", "_"), effective_date,
+            )
+            if lane_key in seen:
+                continue
+            seen.add(lane_key)
+            duplicate = db.query(LaneRateHistory).filter(
+                LaneRateHistory.origin_zip == origin_zip,
+                LaneRateHistory.destination_zip == destination_zip,
+                func.lower(func.coalesce(LaneRateHistory.origin_city, "")) == (origin_city or "").casefold(),
+                func.lower(func.coalesce(LaneRateHistory.origin_state, "")) == (origin_state or "").casefold(),
+                func.lower(func.coalesce(LaneRateHistory.destination_city, "")) == (destination_city or "").casefold(),
+                func.lower(func.coalesce(LaneRateHistory.destination_state, "")) == (destination_state or "").casefold(),
+                func.lower(LaneRateHistory.equipment_type) == equipment.casefold(),
+                LaneRateHistory.effective_date == effective_date,
+            ).first()
+            if duplicate:
+                continue
             db.add(LaneRateHistory(
-                origin_zip=(row.get("origin_zip") or "").strip() or None,
-                destination_zip=(row.get("destination_zip") or "").strip() or None,
-                origin_city=(row.get("origin_city") or "").strip() or None,
-                origin_state=(row.get("origin_state") or "").strip() or None,
-                destination_city=(row.get("destination_city") or "").strip() or None,
-                destination_state=(row.get("destination_state") or "").strip() or None,
+                origin_zip=origin_zip,
+                destination_zip=destination_zip,
+                origin_city=origin_city,
+                origin_state=origin_state,
+                destination_city=destination_city,
+                destination_state=destination_state,
                 equipment_type=equipment,
                 carrier_cost=carrier_cost,
                 customer_rate=customer_rate,
-                effective_date=(row.get("effective_date") or "").strip() or None,
+                effective_date=effective_date,
             ))
             imported += 1
         except (KeyError, ValueError, TypeError) as exc:
@@ -121,7 +154,7 @@ def list_lane_rates(db: Session = Depends(get_db)):
     return db.query(LaneRateHistory).order_by(LaneRateHistory.created_at.desc()).limit(200).all()
 
 
-@router.post("/customer-rules", status_code=201)
+@router.post("/customer-rules", status_code=201, dependencies=[Depends(_require_broker)])
 def upsert_customer_rule(payload: CustomerRuleUpsert, db: Session = Depends(get_db)):
     """FR-018, FR-019, FR-020: Configure per-customer margin, expiry, template, and assumptions."""
     email_norm = payload.customer_email.strip().casefold()
@@ -162,7 +195,7 @@ def list_customer_contacts(customer_email: str, db: Session = Depends(get_db)):
     return db.query(CustomerContact).filter_by(customer_rule_id=rule.id).order_by(CustomerContact.is_primary.desc(), CustomerContact.name.asc()).all()
 
 
-@router.post("/customers/{customer_email}/contacts", status_code=201, dependencies=[Depends(protect)])
+@router.post("/customers/{customer_email}/contacts", status_code=201, dependencies=[Depends(_require_broker)])
 def add_customer_contact(customer_email: str, payload: CustomerContactUpsert, db: Session = Depends(get_db)):
     rule = db.query(CustomerPricingRule).filter(func.lower(CustomerPricingRule.customer_email) == customer_email.strip().casefold()).first()
     if not rule:
@@ -210,7 +243,12 @@ def get_exception_inbox(follow_up_hours: int = 24, db: Session = Depends(get_db)
         try:
             pickup = date.fromisoformat(str(load.pickup_date)[:10]) if load.pickup_date else None
         except ValueError:
-            pass
+            for fmt in ("%m/%d/%Y", "%m-%d-%Y", "%m/%d/%y"):
+                try:
+                    pickup = datetime.strptime(str(load.pickup_date), fmt).date()
+                    break
+                except (ValueError, TypeError):
+                    continue
         if pickup and pickup < today and load.status in {"DRAFT", "TENDERED", "DISPATCHED"}:
             late_pickups.append({"load_id": load.id, "pickup_date": load.pickup_date, "status": load.status})
         if load.status == "DELIVERED" and not load.pod_path:
@@ -234,7 +272,7 @@ def get_exception_inbox(follow_up_hours: int = 24, db: Session = Depends(get_db)
     }
 
 
-@router.post("/exceptions/notify", dependencies=[Depends(protect)])
+@router.post("/exceptions/notify", dependencies=[Depends(_require_broker)])
 def send_exception_notification(follow_up_hours: int = 24, db: Session = Depends(get_db)):
     """FR-030: Send the configured broker an on-demand reminder digest."""
     recipient = settings.BROKER_NOTIFICATION_EMAIL.strip()
@@ -263,7 +301,7 @@ def send_exception_notification(follow_up_hours: int = 24, db: Session = Depends
     )}}
 
 
-@router.post("/communications/draft", status_code=201)
+@router.post("/communications/draft", status_code=201, dependencies=[Depends(_require_broker)])
 def create_communication_draft(payload: DraftCreate, db: Session = Depends(get_db)):
     """FR-031, FR-032, FR-034: Create an approval-required follow-up, customer, carrier, or escalation draft."""
     rfq = db.query(RFQRecord).filter_by(id=payload.rfq_id).first() if payload.rfq_id else None
@@ -314,7 +352,7 @@ def create_communication_draft(payload: DraftCreate, db: Session = Depends(get_d
     return draft
 
 
-@router.post("/rfq/{rfq_id}/missing-info-draft", status_code=201)
+@router.post("/rfq/{rfq_id}/missing-info-draft", status_code=201, dependencies=[Depends(_require_broker)])
 def draft_missing_info_request(rfq_id: str, db: Session = Depends(get_db)):
     """FR-008: Prepare a customer clarification email from the RFQ's missing fields."""
     rfq = db.query(RFQRecord).filter_by(id=rfq_id).first()
@@ -359,7 +397,7 @@ def draft_missing_info_request(rfq_id: str, db: Session = Depends(get_db)):
     return draft
 
 
-@router.post("/communications/{draft_id}/approve-send", dependencies=[Depends(protect)])
+@router.post("/communications/{draft_id}/approve-send", dependencies=[Depends(_require_broker)])
 def approve_and_send_draft(draft_id: str, db: Session = Depends(get_db)):
     """FR-031, FR-032, FR-049: Human approval required before sending communication draft."""
     draft = db.query(CommunicationDraft).filter_by(id=draft_id).first()
@@ -394,7 +432,7 @@ def approve_and_send_draft(draft_id: str, db: Session = Depends(get_db)):
     return draft
 
 
-@router.post("/agency/setup", status_code=201, dependencies=[Depends(protect)])
+@router.post("/agency/setup", status_code=201, dependencies=[Depends(_require_admin)])
 def setup_agency(payload: AgencySetupRequest, db: Session = Depends(get_db)):
     """FR-035: Agency onboarding (company settings + initial admin user)."""
     agency = db.query(AgencySettings).first()
@@ -414,25 +452,28 @@ def setup_agency(payload: AgencySetupRequest, db: Session = Depends(get_db)):
 
     admin_email = payload.admin_email.strip().casefold()
     admin = db.query(AgencyUser).filter(func.lower(AgencyUser.email) == admin_email).first()
+    api_token = None
     if not admin:
         admin = AgencyUser(email=admin_email, name=payload.admin_name, role="ADMIN")
+        api_token = issue_user_token(admin)
         db.add(admin)
     db.commit()
     db.refresh(agency)
-    return agency
+    return {"agency": agency, "admin_user": admin, "api_token": api_token}
 
 
-@router.post("/agency/users", status_code=201, dependencies=[Depends(protect), Depends(_require_admin)])
+@router.post("/agency/users", status_code=201, dependencies=[Depends(_require_admin)])
 def create_agency_user(payload: AgencyUserCreate, db: Session = Depends(get_db)):
     """FR-036: Add team member with ADMIN, BROKER, or VIEWER role."""
     email_norm = payload.email.strip().casefold()
     if db.query(AgencyUser).filter(func.lower(AgencyUser.email) == email_norm).first():
         raise HTTPException(409, "User email already exists")
     user = AgencyUser(email=email_norm, name=payload.name, role=payload.role)
+    api_token = issue_user_token(user)
     db.add(user)
     db.commit()
     db.refresh(user)
-    return user
+    return {"user": user, "api_token": api_token}
 
 
 @router.get("/agency/users", dependencies=[Depends(protect)])
@@ -440,7 +481,17 @@ def list_agency_users(db: Session = Depends(get_db)):
     return db.query(AgencyUser).order_by(AgencyUser.created_at.asc()).all()
 
 
-@router.patch("/agency/retention", dependencies=[Depends(protect), Depends(_require_admin)])
+@router.post("/agency/users/{user_id}/rotate-token", dependencies=[Depends(_require_admin)])
+def rotate_agency_user_token(user_id: str, db: Session = Depends(get_db)):
+    user = db.query(AgencyUser).filter_by(id=user_id, is_active=True).first()
+    if not user:
+        raise HTTPException(404, "Active user not found")
+    api_token = issue_user_token(user)
+    db.commit()
+    return {"user_id": user.id, "api_token": api_token, "expires_at": user.credential_expires_at}
+
+
+@router.patch("/agency/retention", dependencies=[Depends(_require_admin)])
 def update_retention_settings(payload: RetentionUpdate, db: Session = Depends(get_db)):
     """FR-041: Configure data retention period."""
     agency = db.query(AgencySettings).first()
@@ -452,6 +503,13 @@ def update_retention_settings(payload: RetentionUpdate, db: Session = Depends(ge
     db.commit()
     db.refresh(agency)
     return agency
+
+
+@router.post("/agency/retention/run", dependencies=[Depends(_require_admin)])
+def run_retention(dry_run: bool = True, db: Session = Depends(get_db)):
+    """Preview expired closed records by default; deletion requires dry_run=false."""
+    from app.services.retention import purge_expired_data
+    return purge_expired_data(db, dry_run=dry_run)
 
 
 @router.get("/export/quotes.csv")
@@ -484,7 +542,7 @@ def export_loads_csv(db: Session = Depends(get_db)):
     )
 
 
-@router.post("/quotations/retry-failed")
+@router.post("/quotations/retry-failed", dependencies=[Depends(_require_broker)])
 def retry_failed_quote_deliveries(db: Session = Depends(get_db)):
     """FR-042: Retry APPROVED quotations whose SMTP delivery previously failed, without creating duplicates."""
     failed = (
@@ -550,7 +608,7 @@ class CarrierOfferItem(BaseModel):
     available_date: Optional[str] = None
 
 
-@router.post("/loads/{load_id}/carrier-offers/compare")
+@router.post("/loads/{load_id}/carrier-offers/compare", dependencies=[Depends(_require_broker)])
 def compare_carrier_offers(load_id: str, offers: list[CarrierOfferItem], db: Session = Depends(get_db)):
     """FR-066: Compare carrier offers side by side with FMCSA verification status and margin."""
     load = db.query(LoadRecord).filter_by(id=load_id).first()
@@ -577,7 +635,7 @@ class InvoiceReconcileRequest(BaseModel):
     invoice_amount: float
 
 
-@router.post("/loads/{load_id}/reconcile-invoice")
+@router.post("/loads/{load_id}/reconcile-invoice", dependencies=[Depends(_require_broker)])
 def reconcile_invoice_vs_rate_con(load_id: str, payload: InvoiceReconcileRequest, db: Session = Depends(get_db)):
     """FR-063: Reconcile carrier invoice against agreed Rate Confirmation amount."""
     load = db.query(LoadRecord).filter_by(id=load_id).first()
@@ -597,7 +655,7 @@ def reconcile_invoice_vs_rate_con(load_id: str, payload: InvoiceReconcileRequest
     }
 
 
-@router.post("/customers/import-csv")
+@router.post("/customers/import-csv", dependencies=[Depends(_require_broker)])
 async def import_customers_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """Upload customer data & pricing rules CSV (customer_email, company_name, min_margin_percent, default_markup_percent, quote_expiry_hours)."""
     content = (await file.read()).decode("utf-8", errors="replace")
@@ -612,6 +670,12 @@ async def import_customers_csv(file: UploadFile = File(...), db: Session = Depen
             min_margin = float(row.get("min_margin_percent") or 8.0)
             markup = float(row.get("default_markup_percent") or 12.0)
             expiry = int(float(row.get("quote_expiry_hours") or 48))
+            if not math.isfinite(min_margin) or not 0 <= min_margin < 100:
+                raise ValueError("min_margin_percent must be at least 0 and less than 100")
+            if not math.isfinite(markup) or not 0 <= markup <= 500:
+                raise ValueError("default_markup_percent must be between 0 and 500")
+            if not 1 <= expiry <= 8760:
+                raise ValueError("quote_expiry_hours must be between 1 and 8760")
             existing = db.query(CustomerPricingRule).filter(func.lower(CustomerPricingRule.customer_email) == email_norm).first()
             if existing:
                 existing.company_name = (row.get("company_name") or "").strip() or existing.company_name
@@ -643,7 +707,7 @@ def list_transport_vehicles():
     return {"vehicles": VehicleCostService.load_vehicles()}
 
 
-@router.post("/vehicles/import-csv")
+@router.post("/vehicles/import-csv", dependencies=[Depends(_require_broker)])
 async def import_transport_vehicles_csv(file: UploadFile = File(...)):
     """Upload transport vehicles CSV to update master_data/transport_vehicles.csv and refresh cache."""
     from app.services.freight_engine.vehicle import VEHICLE_MASTER_CSV, VehicleCostService

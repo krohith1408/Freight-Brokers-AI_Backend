@@ -37,6 +37,7 @@ class LoadRecord(Base):
     quotation_id = Column(GUID_TYPE(), ForeignKey("quotation_calculations.id", ondelete="SET NULL"), nullable=True, index=True)
     carrier_id = Column(String(36), ForeignKey("carriers.id", ondelete="SET NULL"), nullable=True, index=True)
     status = Column(String(32), default="DRAFT", nullable=False, index=True)  # DRAFT, TENDERED, DISPATCHED, IN_TRANSIT, DELIVERED, POD_RECEIVED, EXCEPTION
+    closed_at = Column(DateTime(timezone=True), nullable=True, index=True)
     origin = Column(String(255), nullable=True)
     destination = Column(String(255), nullable=True)
     pickup_date = Column(String(50), nullable=True)
@@ -151,6 +152,8 @@ class AgencyUser(Base):
     email = Column(String(255), nullable=False, unique=True, index=True)
     name = Column(String(255), nullable=False)
     role = Column(String(32), default="BROKER", nullable=False)  # ADMIN, BROKER, VIEWER
+    credential_hash = Column(String(64), nullable=True, unique=True, index=True)
+    credential_expires_at = Column(DateTime(timezone=True), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 

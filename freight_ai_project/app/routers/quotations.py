@@ -4,6 +4,7 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.database import get_db
 from app.config import settings
@@ -17,12 +18,17 @@ from app.schemas.quotation import (
 )
 from app.services.freight_engine import FreightQuotationEngine
 from app.services.extractor import RFQExtractor
-from app.services.quotation_automation import create_inbox_quotation, deliver_approved_quotation
+from app.services.quotation_automation import (
+    create_inbox_quotation, deliver_approved_quotation, missing_approval_fields,
+    quote_approval_hash, quote_expired,
+)
 from app.utils.identifiers import require_uuid
 from email_extractor.api.routes import protect
 from email_extractor.services.smtp_service import MailSendError, send_email
+from app.auth import require_role
 
 router = APIRouter(prefix="/api/quotations", tags=["Freight Quotations"], dependencies=[Depends(protect)])
+_require_broker = require_role("ADMIN", "BROKER")
 
 
 def _input_snapshot(rfq):
@@ -132,7 +138,7 @@ def _get_calculation(db, quotation_id):
     return quotation
 
 
-@router.post("/calculate/{rfq_id}", response_model=QuotationCalculationResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/calculate/{rfq_id}", response_model=QuotationCalculationResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(_require_broker)])
 def calculate_quotation(rfq_id: str, db: Session = Depends(get_db)):
     rfq_id = require_uuid(rfq_id, "rfq_id")
     rfq = db.query(RFQRecord).filter(RFQRecord.id == rfq_id, RFQRecord.is_rfq.is_(True)).first()
@@ -240,7 +246,7 @@ def list_rfq_quotations(rfq_id: str, db: Session = Depends(get_db)):
     return {"rfq_id": rfq_id, "total": len(items), "items": items}
 
 
-@router.post("/{quotation_id}/recalculate", response_model=QuotationCalculationResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/{quotation_id}/recalculate", response_model=QuotationCalculationResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(_require_broker)])
 def recalculate_quotation(quotation_id: str, db: Session = Depends(get_db)):
     previous = _get_calculation(db, quotation_id)
     rfq = db.query(RFQRecord).filter(RFQRecord.id == previous.rfq_id).first()
@@ -283,13 +289,13 @@ def recalculate_quotation(quotation_id: str, db: Session = Depends(get_db)):
     return replacement
 
 
-@router.patch("/{quotation_id}/review", response_model=QuotationCalculationResponse)
+@router.patch("/{quotation_id}/review", response_model=QuotationCalculationResponse, dependencies=[Depends(_require_broker)])
 def review_quotation(quotation_id: str, payload: QuotationReviewRequest, db: Session = Depends(get_db)):
     quotation = _get_calculation(db, quotation_id)
     if quotation.status != "PENDING_REVIEW":
         raise HTTPException(status_code=409, detail="Only a pending quotation can be edited during review")
-    result = quotation.result or {}
-    pricing = result.setdefault("pricing", {})
+    result = dict(quotation.result or {})
+    pricing = dict(result.get("pricing") or {})
     supplied = payload.model_dump(exclude_unset=True)
     if "quote_amount" in supplied and supplied["quote_amount"] is not None:
         quote_amount = Decimal(supplied["quote_amount"]).quantize(Decimal("0.01"))
@@ -300,14 +306,16 @@ def review_quotation(quotation_id: str, payload: QuotationReviewRequest, db: Ses
         quotation.carrier_cost_amount = Decimal(supplied["carrier_cost_amount"]).quantize(Decimal("0.01"))
     if "broker_notes" in supplied:
         quotation.broker_notes = supplied["broker_notes"]
+    result["pricing"] = pricing
     quotation.result = result
+    flag_modified(quotation, "result")
     _audit(db, quotation, "REVIEWED", {"fields": list(supplied), "pricing": pricing})
     db.commit()
     db.refresh(quotation)
     return quotation
 
 
-@router.post("/{quotation_id}/approve", response_model=QuotationCalculationResponse)
+@router.post("/{quotation_id}/approve", response_model=QuotationCalculationResponse, dependencies=[Depends(_require_broker)])
 def approve_quotation(quotation_id: str, db: Session = Depends(get_db)):
     quotation = _get_calculation(db, quotation_id)
     if quotation.status != "PENDING_REVIEW":
@@ -328,15 +336,19 @@ def approve_quotation(quotation_id: str, db: Session = Depends(get_db)):
             status_code=422,
             detail=f"Quote margin {actual_margin:.2f}% is below the required {threshold:.2f}% floor",
         )
+    rfq = db.query(RFQRecord).filter(RFQRecord.id == quotation.rfq_id).first()
+    if rfq is None:
+        raise HTTPException(status_code=404, detail="Linked RFQ not found")
+    missing = missing_approval_fields(rfq)
+    if missing:
+        raise HTTPException(status_code=422, detail={"message": "Required shipment fields are missing", "missing_fields": missing})
+    quotation.approval_hash = quote_approval_hash(rfq, approved_amount, carrier_cost)
     quotation.approved_amount = approved_amount
     quotation.status = "APPROVED"
     quotation.approved_at = datetime.now(timezone.utc)
     result.setdefault("pricing", {})["quote_amount"] = float(approved_amount)
     quotation.result = result
-
-    rfq = db.query(RFQRecord).filter(RFQRecord.id == quotation.rfq_id).first()
-    if rfq is None:
-        raise HTTPException(status_code=404, detail="Linked RFQ not found")
+    flag_modified(quotation, "result")
     rfq.status = "APPROVED"
     rfq.draft_quote_amount = float(approved_amount)
     rfq.quote_currency = quotation.currency
@@ -347,7 +359,7 @@ def approve_quotation(quotation_id: str, db: Session = Depends(get_db)):
     return quotation
 
 
-@router.post("/{quotation_id}/send", response_model=QuotationCalculationResponse)
+@router.post("/{quotation_id}/send", response_model=QuotationCalculationResponse, dependencies=[Depends(_require_broker)])
 def send_quotation(quotation_id: str, db: Session = Depends(get_db)):
     quotation_id = require_uuid(quotation_id, "quotation_id")
     quotation = (db.query(QuotationCalculation)
@@ -371,6 +383,11 @@ def send_quotation(quotation_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="Simulator RFQs cannot send external customer email")
     if not rfq.customer_email or "@" not in rfq.customer_email:
         raise HTTPException(status_code=422, detail="This RFQ has no valid customer email address")
+    if quote_expired(quotation):
+        raise HTTPException(status_code=409, detail="Quotation has expired; recalculate and approve it again")
+    expected_hash = quote_approval_hash(rfq, quotation.approved_amount, quotation.carrier_cost_amount)
+    if not quotation.approval_hash or quotation.approval_hash != expected_hash:
+        raise HTTPException(status_code=409, detail="Quotation details changed after approval; review and approve it again")
 
     if settings.EMAIL_CELERY_ENABLED:
         from email_queue.tasks import deliver_quotation

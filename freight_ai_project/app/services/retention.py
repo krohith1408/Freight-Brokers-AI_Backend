@@ -1,87 +1,89 @@
-"""Scheduled deletion of expired operational records and their uploaded files."""
+"""Safe retention for closed RFQs and completed loads."""
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.models.operations import (
-    AgencySettings, CommunicationDraft, CustomerContact, CustomerFeedback,
-    CustomerPricingRule, LaneRateHistory, LeadCapture, LoadRecord, PilotOnboarding,
-)
+from app.models.operations import AgencySettings, CommunicationDraft, LoadRecord
 from app.models.rfq import RFQDocument, RFQRecord
 from email_extractor.models import EmailRecord
 
 logger = logging.getLogger(__name__)
 
 
-def purge_expired_data(db: Session, *, now: datetime | None = None) -> dict[str, int]:
-    """Delete records older than the configured agency retention window."""
-    now = now or datetime.utcnow()
+def purge_expired_data(db: Session, *, now: datetime | None = None, dry_run: bool = True) -> dict[str, int | bool]:
+    """Preview or purge records only after they were explicitly closed and aged out.
+
+    Active loads and reusable customer/pricing records are never retention targets.
+    Dry run is the default so accidental callers cannot delete data.
+    """
+    now = now or datetime.now(timezone.utc)
     agency = db.query(AgencySettings).order_by(AgencySettings.updated_at.desc()).first()
     retention_days = agency.retention_days if agency else 365
     cutoff = now - timedelta(days=retention_days)
+
+    closed_loads = db.query(LoadRecord).filter(
+        LoadRecord.status == "POD_RECEIVED",
+        LoadRecord.closed_at.isnot(None),
+        LoadRecord.closed_at < cutoff,
+    ).all()
+    closed_load_ids = {load.id for load in closed_loads}
+    linked_active_rfq_ids = {
+        load.rfq_id for load in db.query(LoadRecord.rfq_id).filter(
+            LoadRecord.rfq_id.isnot(None), LoadRecord.id.notin_(closed_load_ids or {""})
+        ).all()
+    }
+    closed_rfqs = db.query(RFQRecord).filter(
+        RFQRecord.closed_at.isnot(None), RFQRecord.closed_at < cutoff,
+        RFQRecord.id.notin_(linked_active_rfq_ids or {""}),
+    ).all()
+    closed_rfq_ids = {rfq.id for rfq in closed_rfqs}
+
+    source_email_ids = {rfq.source_email_id for rfq in closed_rfqs if rfq.source_email_id}
+    reply_email_ids = {rfq.customer_reply_email_id for rfq in closed_rfqs if rfq.customer_reply_email_id}
+    emails = []
+    if source_email_ids or reply_email_ids:
+        emails = db.query(EmailRecord).filter(EmailRecord.id.in_(source_email_ids | reply_email_ids)).all()
+
+    document_ids = {rfq.document_id for rfq in closed_rfqs if rfq.document_id}
+    documents = db.query(RFQDocument).filter(RFQDocument.id.in_(document_ids)).all() if document_ids else []
+    # A document shared with any RFQ outside this closed set must be preserved.
+    documents = [doc for doc in documents if not any(link.id not in closed_rfq_ids for link in doc.rfqs)]
+
+    sent_drafts = db.query(CommunicationDraft).filter(
+        CommunicationDraft.status == "SENT",
+        CommunicationDraft.sent_at.isnot(None),
+        CommunicationDraft.sent_at < cutoff,
+    ).all()
+    counts: dict[str, int | bool] = {
+        "closed_rfqs": len(closed_rfqs),
+        "completed_loads": len(closed_loads),
+        "documents": len(documents),
+        "closed_emails": len(emails),
+        "sent_drafts": len(sent_drafts),
+        "dry_run": dry_run,
+        "deleted": False,
+    }
+    if dry_run:
+        return counts
+
     file_paths: set[str] = set()
-
-    old_rfqs = db.query(RFQRecord).filter(RFQRecord.created_at < cutoff).all()
-    for rfq in old_rfqs:
-        if rfq.document and rfq.document.stored_path:
-            file_paths.add(rfq.document.stored_path)
-        db.delete(rfq)
-
-    # Also remove expired uploaded documents that no longer have an RFQ.
-    old_documents = (
-        db.query(RFQDocument)
-        .filter(RFQDocument.created_at < cutoff, ~RFQDocument.rfqs.any())
-        .all()
-    )
-    for document in old_documents:
+    for document in documents:
         if document.stored_path:
             file_paths.add(document.stored_path)
         db.delete(document)
-
-    aware_cutoff = cutoff.replace(tzinfo=timezone.utc)
-    old_emails = db.query(EmailRecord).filter(
-        EmailRecord.created_at < aware_cutoff,
-        ~EmailRecord.rfq.has(),
-        ~db.query(RFQRecord.id).filter(RFQRecord.customer_reply_email_id == EmailRecord.id).exists(),
-    ).all()
-    for email in old_emails:
-        file_paths.update(a.file_path for a in email.attachments if a.file_path)
-        db.delete(email)
-
-    old_loads = db.query(LoadRecord).filter(LoadRecord.created_at < cutoff).all()
-    for load in old_loads:
+    for rfq in closed_rfqs:
+        db.delete(rfq)
+    for load in closed_loads:
         if load.pod_path:
             file_paths.add(load.pod_path)
         db.delete(load)
-
-    old_rules = db.query(CustomerPricingRule).filter(CustomerPricingRule.created_at < cutoff).all()
-    old_rule_ids = [rule.id for rule in old_rules]
-    if old_rule_ids:
-        db.query(CustomerContact).filter(CustomerContact.customer_rule_id.in_(old_rule_ids)).delete(synchronize_session=False)
-    for rule in old_rules:
-        db.delete(rule)
-
-    draft_count = db.query(CommunicationDraft).filter(CommunicationDraft.created_at < cutoff).delete(synchronize_session=False)
-    contact_count = db.query(CustomerContact).filter(CustomerContact.created_at < cutoff).delete(synchronize_session=False)
-    rate_count = db.query(LaneRateHistory).filter(LaneRateHistory.created_at < cutoff).delete(synchronize_session=False)
-    lead_count = db.query(LeadCapture).filter(LeadCapture.created_at < cutoff).delete(synchronize_session=False)
-    pilot_count = db.query(PilotOnboarding).filter(PilotOnboarding.created_at < cutoff).delete(synchronize_session=False)
-    feedback_count = db.query(CustomerFeedback).filter(CustomerFeedback.created_at < cutoff).delete(synchronize_session=False)
-    counts = {
-        "rfqs": len(old_rfqs),
-        "documents": len(old_documents),
-        "emails": len(old_emails),
-        "loads": len(old_loads),
-        "communication_drafts": draft_count,
-        "customer_contacts": contact_count,
-        "customer_rules": len(old_rules),
-        "lane_rates": rate_count,
-        "leads": lead_count,
-        "pilot_onboardings": pilot_count,
-        "feedback": feedback_count,
-    }
+    for email in emails:
+        file_paths.update(item.file_path for item in email.attachments if item.file_path)
+        db.delete(email)
+    for draft in sent_drafts:
+        db.delete(draft)
     db.commit()
 
     removed_files = 0
@@ -92,4 +94,6 @@ def purge_expired_data(db: Session, *, now: datetime | None = None) -> dict[str,
         except OSError:
             logger.exception("Could not remove expired upload %s", stored_path)
     counts["files"] = removed_files
+    counts["dry_run"] = False
+    counts["deleted"] = True
     return counts

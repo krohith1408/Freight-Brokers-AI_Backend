@@ -1,4 +1,5 @@
 import os
+import math
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, status
 from fastapi.responses import FileResponse
@@ -12,6 +13,7 @@ from app.database import get_db
 from app.config import settings
 from app.models.rfq import RFQDocument, RFQRecord
 from app.models.quotation import QuotationAuditLog, QuotationCalculation
+from app.models.operations import CustomerPricingRule
 from app.schemas.rfq import RFQResponse, RFQListResponse, RFQUpdateQuoteRequest, RFQDashboardResponse
 from app.services.file_storage import FileStorageService
 from app.services.parsers.email_parser import EmailParser
@@ -25,8 +27,26 @@ from email_extractor.services.smtp_service import send_email, MailSendError
 from email_extractor.models import EmailRecord
 from app.services.llm_rfq_extractor import active_provider as llm_provider, configured as llm_configured, extract as extract_rfq_with_llm
 from app.services.local_nlp_rfq_extractor import extract as extract_rfq_with_local_nlp
+from app.auth import require_role
+from app.services.quotation_automation import quote_approval_hash, missing_approval_fields
 
-router = APIRouter(prefix="/rfq", tags=["RFQ Upload & Management"])
+router = APIRouter(prefix="/rfq", tags=["RFQ Upload & Management"], dependencies=[Depends(protect)])
+_require_broker = require_role("ADMIN", "BROKER")
+
+
+def _parse_import_date(value):
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10]).isoformat()
+    except ValueError:
+        for fmt in ("%m/%d/%Y", "%m-%d-%Y", "%m/%d/%y"):
+            try:
+                return datetime.strptime(text, fmt).date().isoformat()
+            except ValueError:
+                continue
+    raise ValueError(f"Invalid date: {text}")
 
 
 class QuoteOutcomeUpdate(BaseModel):
@@ -46,7 +66,7 @@ def _require_minimum_margin(quote_amount, carrier_cost, min_margin_percent=None)
     if margin < threshold:
         raise HTTPException(422, f"Quote margin {margin:.2f}% is below the required {threshold:.2f}% floor")
 
-@router.post("/upload", response_model=RFQResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/upload", response_model=RFQResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(_require_broker)])
 async def upload_rfq_file(
     file: UploadFile = File(..., description="Upload email (.eml, .msg), PDF, or image file"),
     db: Session = Depends(get_db),
@@ -177,7 +197,7 @@ async def upload_rfq_file(
     return rfq_record
 
 
-@router.post("/upload-and-send", status_code=status.HTTP_201_CREATED)
+@router.post("/upload-and-send", status_code=status.HTTP_201_CREATED, dependencies=[Depends(_require_broker)])
 async def upload_rfq_file_and_send(
     file: UploadFile = File(..., description="Upload PDF, email (.eml/.msg), text, or image file"),
     recipient_email: Optional[str] = Form(None, description="Optional override email (defaults to email found inside the document)"),
@@ -307,7 +327,7 @@ async def upload_rfq_file_and_send(
     }
 
 
-@router.post("/upload-csv-and-send", status_code=status.HTTP_201_CREATED)
+@router.post("/upload-csv-and-send", status_code=status.HTTP_201_CREATED, dependencies=[Depends(_require_broker)])
 async def upload_csv_rfqs_and_send(
     file: UploadFile = File(..., description="Upload CSV file with customer RFQ rows"),
     recipient_email: Optional[str] = Form(None, description="Optional override destination email for all rows"),
@@ -326,9 +346,19 @@ async def upload_csv_rfqs_and_send(
     for idx, row in enumerate(rows, start=1):
         target_email = (recipient_email or row.get("customer_email") or "").strip() or None
         weight_raw = row.get("weight_lbs") or row.get("weight")
-        weight_val = float(weight_raw) if weight_raw not in (None, "") else None
         pallets_raw = row.get("pallet_count") or row.get("pallets")
-        pallets_val = int(float(pallets_raw)) if pallets_raw not in (None, "") else None
+        try:
+            weight_val = float(weight_raw) if weight_raw not in (None, "") else None
+            if weight_val is not None and (not math.isfinite(weight_val) or weight_val <= 0):
+                raise ValueError("weight_lbs must be a positive finite number")
+            pallets_val = int(float(pallets_raw)) if pallets_raw not in (None, "") else None
+            if pallets_val is not None and pallets_val < 0:
+                raise ValueError("pallet_count cannot be negative")
+            pickup_date = _parse_import_date(row.get("pickup_date"))
+            delivery_date = _parse_import_date(row.get("delivery_date"))
+        except (TypeError, ValueError, OverflowError) as exc:
+            results.append({"row": idx, "sent": False, "error": str(exc)})
+            continue
         reqs_raw = (row.get("special_requirements") or "").strip()
         special_reqs = [s.strip() for s in reqs_raw.split("|") if s.strip()] if reqs_raw else []
 
@@ -349,8 +379,8 @@ async def upload_csv_rfqs_and_send(
             destination_city=(row.get("destination_city") or "").strip() or None,
             destination_state=(row.get("destination_state") or "").strip() or None,
             destination_zip=(row.get("destination_zip") or "").strip() or None,
-            pickup_date=(row.get("pickup_date") or "").strip() or None,
-            delivery_date=(row.get("delivery_date") or "").strip() or None,
+            pickup_date=pickup_date,
+            delivery_date=delivery_date,
             equipment_type=(row.get("equipment_type") or "").strip() or None,
             commodity=(row.get("commodity") or "").strip() or None,
             item_transport=(row.get("commodity") or "").strip() or None,
@@ -516,7 +546,7 @@ def list_rfqs(
     return RFQListResponse(total=total, items=items)
 
 
-@router.patch("/{rfq_id}/outcome")
+@router.patch("/{rfq_id}/outcome", dependencies=[Depends(_require_broker)])
 def update_quote_outcome(rfq_id: str, payload: QuoteOutcomeUpdate, db: Session = Depends(get_db)):
     """FR-005: Let a broker record a quote as won, lost, or still pending."""
     rfq_id = require_uuid(rfq_id, "rfq_id")
@@ -525,6 +555,7 @@ def update_quote_outcome(rfq_id: str, payload: QuoteOutcomeUpdate, db: Session =
         raise HTTPException(status_code=404, detail="RFQ not found")
     response_status = {"WON": "ACCEPTED", "LOST": "DECLINED", "PENDING": "AWAITING_REPLY"}[payload.outcome]
     rfq.customer_response_status = response_status
+    rfq.closed_at = datetime.now(timezone.utc) if payload.outcome in {"WON", "LOST"} else None
     if payload.notes is not None:
         rfq.broker_notes = payload.notes
     latest = (db.query(QuotationCalculation)
@@ -567,7 +598,7 @@ def _apply_email_extraction(rfq: RFQRecord, data: dict, provider: str):
     rfq.evidence_map = {**(rfq.evidence_map or {}), "_extraction": {"provider": provider}}
 
 
-@router.post("/{rfq_id}/extract-nlp", response_model=RFQResponse, dependencies=[Depends(protect)])
+@router.post("/{rfq_id}/extract-nlp", response_model=RFQResponse, dependencies=[Depends(_require_broker)])
 def reextract_rfq_with_nlp(rfq_id: str, db: Session = Depends(get_db)):
     """Re-run local NLP extraction for an already stored inbox RFQ; no API key needed."""
     rfq_id = require_uuid(rfq_id, "rfq_id")
@@ -596,7 +627,7 @@ def reextract_rfq_with_nlp(rfq_id: str, db: Session = Depends(get_db)):
     return rfq
 
 
-@router.post("/{rfq_id}/extract-llm", response_model=RFQResponse, dependencies=[Depends(protect)])
+@router.post("/{rfq_id}/extract-llm", response_model=RFQResponse, dependencies=[Depends(_require_broker)])
 def reextract_rfq_with_llm(rfq_id: str, db: Session = Depends(get_db)):
     """Re-run grounded OpenAI extraction for an already stored inbox RFQ."""
     rfq_id = require_uuid(rfq_id, "rfq_id")
@@ -626,7 +657,7 @@ def reextract_rfq_with_llm(rfq_id: str, db: Session = Depends(get_db)):
     db.refresh(rfq)
     return rfq
 
-@router.put("/{rfq_id}/quote", response_model=RFQResponse, dependencies=[Depends(protect)])
+@router.put("/{rfq_id}/quote", response_model=RFQResponse, dependencies=[Depends(_require_broker)])
 def update_broker_quote(
     rfq_id: str,
     update_data: RFQUpdateQuoteRequest,
@@ -652,6 +683,10 @@ def update_broker_quote(
         if supplied_fields - {"broker_notes"}:
             raise HTTPException(status_code=409, detail="This quote was already sent. Keep its sent RFQ snapshot unchanged; create a new RFQ for revised load details or pricing.")
 
+    supplied_fields = set(update_data.model_dump(exclude_unset=True))
+    material_edit = bool(supplied_fields - {"broker_notes", "status"})
+    was_approved = rfq.status == "APPROVED"
+
     # Update quote fields
     if update_data.draft_quote_amount is not None:
         rfq.draft_quote_amount = update_data.draft_quote_amount
@@ -667,6 +702,7 @@ def update_broker_quote(
         if rfq.status == "QUOTED" and requested_status != "QUOTED":
             raise HTTPException(status_code=409, detail="A sent quote cannot be moved to another status. Create a new RFQ for a new customer request.")
         rfq.status = requested_status
+        rfq.closed_at = datetime.now(timezone.utc) if requested_status == "REJECTED" else None
     if update_data.broker_notes is not None:
         rfq.broker_notes = update_data.broker_notes
 
@@ -756,13 +792,43 @@ def update_broker_quote(
         if update_data.draft_quote_amount is None:
             rfq.draft_quote_amount = recalculated_breakdown["pricing_recommendations"]["recommended_quote"]
 
+    if was_approved and material_edit:
+        if not (update_data.status and update_data.status.upper() == "APPROVED"):
+            rfq.status = "PENDING_REVIEW"
+            rfq.closed_at = None
+        breakdown_copy = dict(rfq.quote_breakdown or {})
+        breakdown_copy.pop("approval_hash", None)
+        rfq.quote_breakdown = breakdown_copy
+        if latest_quote := (db.query(QuotationCalculation)
+                            .filter(QuotationCalculation.rfq_id == rfq.id)
+                            .order_by(QuotationCalculation.created_at.desc())
+                            .first()):
+            if latest_quote.status not in {"SENT", "SUPERSEDED"}:
+                latest_quote.status = "SUPERSEDED"
+                latest_quote.approval_hash = None
+
     if update_data.status and update_data.status.upper() == "APPROVED":
         pricing_result = (rfq.quote_breakdown or {}).get("pricing_recommendations") or {}
+        rule = db.query(CustomerPricingRule).filter(func.lower(CustomerPricingRule.customer_email) == (rfq.customer_email or "").strip().casefold()).first()
         _require_minimum_margin(
             rfq.draft_quote_amount,
             (rfq.quote_breakdown or {}).get("carrier_cost_total"),
-            pricing_result.get("min_margin_percent"),
+            rule.min_margin_percent if rule else pricing_result.get("min_margin_percent"),
         )
+        missing = missing_approval_fields(rfq)
+        if missing:
+            raise HTTPException(status_code=422, detail={"message": "Required shipment fields are missing", "missing_fields": missing})
+        breakdown_copy = dict(rfq.quote_breakdown or {})
+        pricing_copy = dict(breakdown_copy.get("pricing_recommendations") or {})
+        expiry_hours = rule.quote_expiry_hours if rule else settings.DEFAULT_QUOTE_EXPIRY_HOURS
+        pricing_copy["valid_until"] = (datetime.now(timezone.utc) + timedelta(hours=expiry_hours)).strftime("%Y-%m-%d %H:%M UTC")
+        pricing_copy["min_margin_percent"] = rule.min_margin_percent if rule else settings.MIN_MARGIN_PERCENT
+        breakdown_copy["pricing_recommendations"] = pricing_copy
+        breakdown_copy["approval_hash"] = quote_approval_hash(
+            rfq, rfq.draft_quote_amount, breakdown_copy.get("carrier_cost_total"),
+        )
+        rfq.quote_breakdown = breakdown_copy
+        rfq.closed_at = None
 
     latest_quote = (db.query(QuotationCalculation)
                     .filter(QuotationCalculation.rfq_id == rfq.id)
@@ -968,7 +1034,7 @@ def preview_customer_quote(rfq_id: str, db: Session = Depends(get_db)):
             "distance_source": breakdown["distance_source"]}
 
 
-@router.post("/{rfq_id}/send-quote", dependencies=[Depends(protect)])
+@router.post("/{rfq_id}/send-quote", dependencies=[Depends(_require_broker)])
 def send_customer_quote(rfq_id: str, db: Session = Depends(get_db)):
     """Send the reviewed freight quote as a reply to the customer's source email."""
     rfq_id = require_uuid(rfq_id, "rfq_id")
@@ -996,7 +1062,23 @@ def send_customer_quote(rfq_id: str, db: Session = Depends(get_db)):
     breakdown = QuoteService.calculate_detailed_quote(rfq_data)
     if not breakdown:
         raise HTTPException(status_code=422, detail="Cannot send quote: origin and destination are required.")
-    _require_minimum_margin(rfq.draft_quote_amount, breakdown.get("carrier_cost_total"))
+    rule = db.query(CustomerPricingRule).filter(func.lower(CustomerPricingRule.customer_email) == (rfq.customer_email or "").strip().casefold()).first()
+    _require_minimum_margin(rfq.draft_quote_amount, breakdown.get("carrier_cost_total"), rule.min_margin_percent if rule else None)
+    approved_hash = (rfq.quote_breakdown or {}).get("approval_hash")
+    expected_hash = quote_approval_hash(rfq, rfq.draft_quote_amount, breakdown.get("carrier_cost_total"))
+    if not approved_hash or approved_hash != expected_hash:
+        rfq.status = "PENDING_REVIEW"
+        db.commit()
+        raise HTTPException(status_code=409, detail="RFQ details changed after approval; review and approve the quote again")
+    pricing_details = (rfq.quote_breakdown or {}).get("pricing_recommendations") or {}
+    valid_until = pricing_details.get("valid_until")
+    if valid_until:
+        try:
+            expires = datetime.strptime(valid_until, "%Y-%m-%d %H:%M UTC").replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=409, detail="Quote expiry is invalid; review the RFQ and approve it again")
+        if expires <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=409, detail="Quote has expired; review the RFQ and approve it again")
     draft = _customer_quote_email(rfq, breakdown)
     if settings.EMAIL_CELERY_ENABLED:
         from email_queue.tasks import send_rfq_quote

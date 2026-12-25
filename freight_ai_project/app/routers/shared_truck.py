@@ -26,8 +26,11 @@ from app.services.shared_truck.operations import (
     report_breakdown,
     update_truck_location,
 )
+from email_extractor.api.routes import protect
+from app.auth import require_role
 
-router = APIRouter(prefix="/api/v1/shared", tags=["Shared Truck Freight"])
+router = APIRouter(prefix="/api/v1/shared", tags=["Shared Truck Freight"], dependencies=[Depends(protect)])
+_require_broker = require_role("ADMIN", "BROKER")
 
 
 class TruckCreate(BaseModel):
@@ -143,7 +146,7 @@ def get_shared_settings(db: Session = Depends(get_db)):
     return get_settings(db)
 
 
-@router.post("/logistics-companies", status_code=201)
+@router.post("/logistics-companies", status_code=201, dependencies=[Depends(_require_broker)])
 def create_logistics_company(payload: LogisticsCompanyCreate, db: Session = Depends(get_db)):
     company = LogisticsCompany(**payload.model_dump())
     db.add(company)
@@ -157,7 +160,7 @@ def list_logistics_companies(db: Session = Depends(get_db)):
     return db.query(LogisticsCompany).order_by(LogisticsCompany.created_at.desc()).all()
 
 
-@router.patch("/logistics-companies/{company_id}/status")
+@router.patch("/logistics-companies/{company_id}/status", dependencies=[Depends(_require_broker)])
 def update_logistics_company_status(company_id: str, payload: LogisticsCompanyStatusUpdate, db: Session = Depends(get_db)):
     company = db.query(LogisticsCompany).filter_by(id=company_id).first()
     if not company:
@@ -168,7 +171,7 @@ def update_logistics_company_status(company_id: str, payload: LogisticsCompanySt
     return company
 
 
-@router.post("/truck-types", status_code=201)
+@router.post("/truck-types", status_code=201, dependencies=[Depends(_require_broker)])
 def create_truck_type(payload: TruckTypeCreate, db: Session = Depends(get_db)):
     if db.query(TruckType).filter_by(code=payload.code.strip().upper()).first():
         raise HTTPException(409, "Truck type code already exists")
@@ -186,7 +189,7 @@ def list_truck_types(db: Session = Depends(get_db)):
     return db.query(TruckType).filter_by(is_active=True).order_by(TruckType.name).all()
 
 
-@router.patch("/settings")
+@router.patch("/settings", dependencies=[Depends(require_role("ADMIN"))])
 def update_shared_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
     cfg = get_settings(db)
     for k, v in payload.model_dump(exclude_none=True).items():
@@ -196,7 +199,7 @@ def update_shared_settings(payload: SettingsUpdate, db: Session = Depends(get_db
     return cfg
 
 
-@router.post("/trucks", status_code=201)
+@router.post("/trucks", status_code=201, dependencies=[Depends(_require_broker)])
 def create_truck(payload: TruckCreate, db: Session = Depends(get_db)):
     if db.query(Truck).filter_by(reg_no=payload.reg_no).first():
         raise HTTPException(409, "Truck reg_no already exists")
@@ -247,7 +250,7 @@ def get_truck_detail(truck_id: str, db: Session = Depends(get_db)):
     }
 
 
-@router.patch("/trucks/{truck_id}/lifecycle")
+@router.patch("/trucks/{truck_id}/lifecycle", dependencies=[Depends(_require_broker)])
 def update_truck_lifecycle(truck_id: str, payload: TruckLifecycleUpdate, db: Session = Depends(get_db)):
     truck = db.query(Truck).filter_by(id=truck_id).first()
     if not truck:
@@ -264,7 +267,7 @@ def update_truck_lifecycle(truck_id: str, payload: TruckLifecycleUpdate, db: Ses
     return truck
 
 
-@router.post("/drivers", status_code=201)
+@router.post("/drivers", status_code=201, dependencies=[Depends(_require_broker)])
 def create_driver(payload: DriverCreate, db: Session = Depends(get_db)):
     if payload.truck_id and not db.query(Truck).filter_by(id=payload.truck_id).first():
         raise HTTPException(404, "Truck not found")
@@ -291,7 +294,7 @@ def list_truck_driver_assignments(truck_id: Optional[str] = None, db: Session = 
     return query.order_by(TruckDriverAssignment.assigned_at.desc()).all()
 
 
-@router.post("/trucks/{truck_id}/drivers", status_code=201)
+@router.post("/trucks/{truck_id}/drivers", status_code=201, dependencies=[Depends(_require_broker)])
 def assign_driver_to_truck(truck_id: str, payload: TruckDriverAssignRequest, db: Session = Depends(get_db)):
     truck = db.query(Truck).filter_by(id=truck_id).first()
     driver = db.query(Driver).filter_by(id=payload.driver_id).first()
@@ -320,7 +323,7 @@ def list_truck_customer_assignments(truck_id: Optional[str] = None, customer_id:
     return query.order_by(TruckCustomerAssignment.assigned_at.desc()).all()
 
 
-@router.post("/customers", status_code=201)
+@router.post("/customers", status_code=201, dependencies=[Depends(_require_broker)])
 def create_shared_customer(payload: CustomerCreate, db: Session = Depends(get_db)):
     cust = SharedCustomer(**payload.model_dump())
     db.add(cust)
@@ -334,7 +337,7 @@ def list_shared_customers(db: Session = Depends(get_db)):
     return db.query(SharedCustomer).all()
 
 
-@router.post("/bookings", status_code=201)
+@router.post("/bookings", status_code=201, dependencies=[Depends(_require_broker)])
 def create_booking(payload: BookingCreate, db: Session = Depends(get_db)):
     if not db.query(SharedCustomer).filter_by(id=payload.customer_id).first():
         raise HTTPException(404, "Customer not found")
@@ -361,7 +364,7 @@ def get_booking_status(booking_id: str, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/bookings/{booking_id}/cancel")
+@router.post("/bookings/{booking_id}/cancel", dependencies=[Depends(_require_broker)])
 def cancel_booking_route(booking_id: str, db: Session = Depends(get_db)):
     try:
         return cancel_booking(db, booking_id)
@@ -369,7 +372,7 @@ def cancel_booking_route(booking_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.post("/trips", status_code=201)
+@router.post("/trips", status_code=201, dependencies=[Depends(_require_broker)])
 def start_trip(payload: TripCreate, db: Session = Depends(get_db)):
     truck = db.query(Truck).filter_by(id=payload.truck_id).first()
     if not truck:
@@ -385,7 +388,7 @@ def start_trip(payload: TripCreate, db: Session = Depends(get_db)):
     return trip
 
 
-@router.post("/trucks/{truck_id}/location")
+@router.post("/trucks/{truck_id}/location", dependencies=[Depends(_require_broker)])
 def post_truck_location(truck_id: str, payload: LocationUpdate, db: Session = Depends(get_db)):
     try:
         return update_truck_location(db, truck_id, payload.lat, payload.lng, payload.speed)
@@ -393,7 +396,7 @@ def post_truck_location(truck_id: str, payload: LocationUpdate, db: Session = De
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.post("/trucks/{truck_id}/breakdown")
+@router.post("/trucks/{truck_id}/breakdown", dependencies=[Depends(_require_broker)])
 def post_truck_breakdown(truck_id: str, db: Session = Depends(get_db)):
     try:
         return report_breakdown(db, truck_id)
@@ -401,7 +404,7 @@ def post_truck_breakdown(truck_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.post("/offers/{offer_id}/accept")
+@router.post("/offers/{offer_id}/accept", dependencies=[Depends(_require_broker)])
 def accept_offer_route(offer_id: str, db: Session = Depends(get_db)):
     try:
         return accept_offer(db, offer_id)
@@ -411,7 +414,7 @@ def accept_offer_route(offer_id: str, db: Session = Depends(get_db)):
         raise HTTPException(409, str(exc)) from exc
 
 
-@router.post("/offers/{offer_id}/reject")
+@router.post("/offers/{offer_id}/reject", dependencies=[Depends(_require_broker)])
 def reject_offer_route(offer_id: str, db: Session = Depends(get_db)):
     try:
         return reject_offer(db, offer_id)
@@ -419,7 +422,7 @@ def reject_offer_route(offer_id: str, db: Session = Depends(get_db)):
         raise HTTPException(400, str(exc)) from exc
 
 
-@router.post("/stops/{stop_id}/complete")
+@router.post("/stops/{stop_id}/complete", dependencies=[Depends(_require_broker)])
 def complete_stop_route(stop_id: str, payload: StopCompleteRequest, db: Session = Depends(get_db)):
     try:
         return complete_stop(db, stop_id, payload.otp, payload.photo_url, payload.actual_weight_kg)
@@ -429,7 +432,7 @@ def complete_stop_route(stop_id: str, payload: StopCompleteRequest, db: Session 
         raise HTTPException(422, str(exc)) from exc
 
 
-@router.post("/recommend")
+@router.post("/recommend", dependencies=[Depends(_require_broker)])
 def run_waiting_queue_and_expiry(db: Session = Depends(get_db)):
     expiry_summary = expire_stale_offers_and_bookings(db)
     trucks = db.query(Truck).filter(Truck.status.in_(["IDLE", "ON_TRIP"])).all()
@@ -442,7 +445,7 @@ def run_waiting_queue_and_expiry(db: Session = Depends(get_db)):
     return {**expiry_summary, "recommended_offers": offers_created}
 
 
-@router.post("/simulator/seed")
+@router.post("/simulator/seed", dependencies=[Depends(require_role("ADMIN"))])
 def seed_shared_truck_simulator_route(db: Session = Depends(get_db)):
     """Seed realistic simulator trucks, drivers, customers, an active trip, and bookings."""
     now = datetime.utcnow()

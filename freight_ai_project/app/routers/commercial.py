@@ -8,6 +8,8 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.config import settings
+from email_extractor.api.routes import protect
+from app.auth import require_role
 from app.models.operations import CustomerFeedback, LeadCapture, LoadRecord, PilotOnboarding
 from app.models.quotation import QuotationCalculation
 from app.models.rfq import RFQRecord
@@ -17,6 +19,7 @@ from app.services.parsers.email_parser import EmailParser
 from email_extractor.models import EmailRecord
 
 router = APIRouter(prefix="/api/v1", tags=["Commercial & Growth"])
+_require_broker = require_role("ADMIN", "BROKER")
 
 
 class ROICalculatorRequest(BaseModel):
@@ -154,7 +157,7 @@ def capture_lead(payload: LeadCreateRequest, db: Session = Depends(get_db)):
     return lead
 
 
-@router.post("/pilots", status_code=201)
+@router.post("/pilots", status_code=201, dependencies=[Depends(_require_broker)])
 def onboard_pilot(payload: PilotCreateRequest, db: Session = Depends(get_db)):
     """FR-075: Customer pilot onboarding with baseline metrics and success criteria."""
     pilot = PilotOnboarding(**payload.model_dump())
@@ -164,7 +167,7 @@ def onboard_pilot(payload: PilotCreateRequest, db: Session = Depends(get_db)):
     return pilot
 
 
-@router.get("/usage/metering")
+@router.get("/usage/metering", dependencies=[Depends(protect)])
 def get_usage_metering(db: Session = Depends(get_db)):
     """FR-076: Usage metering (emails synced, RFQs, quotes calculated/sent, loads created, unit AI cost)."""
     emails_count = db.query(EmailRecord).count()
@@ -187,7 +190,7 @@ def get_usage_metering(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/feedback", status_code=201)
+@router.post("/feedback", status_code=201, dependencies=[Depends(_require_broker)])
 def submit_feedback(payload: FeedbackCreateRequest, db: Session = Depends(get_db)):
     """FR-078: Customer feedback capture tied to task and release."""
     fb = CustomerFeedback(**payload.model_dump())
