@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base, get_db
+from app.config import settings
 from app.main import app
 from app.models.shared_truck import (
     Booking, Driver, Offer, SharedCustomer, Stop, Trip, Truck
@@ -17,6 +18,7 @@ from app.services.shared_truck.matching import (
 )
 from app.services.shared_truck.operations import (
     OfferExpiredError,
+    ProofVerificationError,
     accept_offer,
     cancel_booking,
     complete_stop,
@@ -53,7 +55,8 @@ def _isolated_db():
         app.dependency_overrides.pop(get_db, None)
 
 
-client = TestClient(app)
+settings.API_SECRET_KEY = "shared-truck-test-key"
+client = TestClient(app, headers={"X-API-Key": "shared-truck-test-key"})
 
 
 def test_pdf_section4_every_route_part_weight_example():
@@ -160,20 +163,22 @@ def test_full_api_flow_match_accept_gps_arrived_otp_complete_and_waiting_recomme
     pick_stop = db.query(Stop).filter(Stop.booking_id == booking_id, Stop.type == "PICKUP").first()
     drop_stop = db.query(Stop).filter(Stop.booking_id == booking_id, Stop.type == "DROP").first()
     pick_id, drop_id = pick_stop.id, drop_stop.id
+    booking = db.query(Booking).filter_by(id=booking_id).first()
+    pickup_otp, drop_otp = booking.pickup_otp, booking.drop_otp
     db.close()
 
     # Completing stop without photo or with wrong OTP fails (422)
     assert client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": "1234", "photo_url": ""}).status_code == 422
-    assert client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": "9999", "photo_url": "s3://proof.jpg"}).status_code == 422
+    assert client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": "not-the-code", "photo_url": "s3://proof.jpg"}).status_code == 422
 
     # Valid OTP + photo completes pickup, updates truck load, and is idempotent on repeat
-    comp1 = client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": "1234", "photo_url": "s3://pick.jpg"})
+    comp1 = client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": pickup_otp, "photo_url": "s3://pick.jpg"})
     assert comp1.status_code == 200
-    comp_idem = client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": "1234", "photo_url": "s3://pick.jpg"})
+    comp_idem = client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": pickup_otp, "photo_url": "s3://pick.jpg"})
     assert comp_idem.json()["idempotent"] is True
 
     # Valid drop OTP + photo completes delivery
-    comp2 = client.post(f"/api/v1/shared/stops/{drop_id}/complete", json={"otp": "5678", "photo_url": "s3://drop.jpg"})
+    comp2 = client.post(f"/api/v1/shared/stops/{drop_id}/complete", json={"otp": drop_otp, "photo_url": "s3://drop.jpg"})
     assert comp2.status_code == 200
     assert client.get(f"/api/v1/shared/bookings/{booking_id}").json()["booking"]["status"] == "DELIVERED"
 
@@ -332,10 +337,18 @@ def test_five_customer_shared_truck_unload_frees_space_and_material_check():
     m5 = match_and_offer_booking(db, b5, now)
     assert m5["status"] == "WAITING"
 
+    # B1's drop is sequence 2, so it cannot complete before B2's sequence-1 pickup.
+    with pytest.raises(ProofVerificationError):
+        complete_stop(db, stop_b1_drop.id, otp=b1.drop_otp, photo_url="s3://b1_pod.jpg", now=now + timedelta(minutes=20))
+    first_stop = db.query(Stop).filter_by(trip_id=trip.id).order_by(Stop.seq).first()
+    first_booking = db.query(Booking).filter_by(id=first_stop.booking_id).first()
+    res_pick = complete_stop(db, first_stop.id, otp=first_booking.pickup_otp, photo_url="s3://b2_pick.jpg", now=now + timedelta(minutes=19))
+    assert res_pick["status"] == "DONE"
+
     # Now deliver/unload Customer 1 (B1 drop, 4,000 kg FOOD unloaded) -> frees 4,000 kg & removes FOOD!
-    res_drop = complete_stop(db, stop_b1_drop.id, otp="5678", photo_url="s3://b1_pod.jpg", now=now + timedelta(minutes=20))
+    res_drop = complete_stop(db, stop_b1_drop.id, otp=b1.drop_otp, photo_url="s3://b1_pod.jpg", now=now + timedelta(minutes=20))
     assert res_drop["status"] == "DONE"
-    assert res_drop["truck_load_kg"] == 0.0  # b1 (4,000) unloaded before b2 pickup
+    assert res_drop["truck_load_kg"] == b2.weight_kg  # B2 was picked up first; B1's cargo is now unloaded.
     assert b1.status == "DELIVERED"
 
     print(

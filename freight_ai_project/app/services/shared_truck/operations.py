@@ -349,7 +349,9 @@ def complete_stop(
                 Stop.booking_id == stop.booking_id,
                 Stop.type == "PICKUP",
             ).first()
-            if pickup is None or pickup.status != "DONE":
+            pickup_completed = pickup is not None and pickup.status == "DONE"
+            already_onboard = booking is not None and booking.status in {"PICKED_UP", "CANCELLED", "DELIVERED"}
+            if not pickup_completed and not already_onboard:
                 raise ProofVerificationError("Booking must be picked up before delivery")
         expected_otp = booking.pickup_otp if stop.type == "PICKUP" else booking.drop_otp
         if not otp or otp.strip() != expected_otp:
