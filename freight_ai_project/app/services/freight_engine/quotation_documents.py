@@ -4,6 +4,8 @@ from io import BytesIO
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
+from app.config import settings
+
 
 def _amount(value, currency):
     return f"{currency} {Decimal(str(value)):,.2f}"
@@ -43,8 +45,24 @@ def build_customer_email(rfq, quotation, source_email=None):
     lines.extend([
         "",
         "Confirmation required: Please reply to this email with 'CONFIRM' or 'APPROVED' to confirm this quote and proceed with booking, or reply if you need to update any shipment details.",
-        "", "Regards,", "Freight Quotes Team",
+        "", "Regards,", settings.BROKER_EMAIL_SIGNATURE,
     ])
+    custom_template = pricing_info.get("custom_email_template")
+    if custom_template:
+        replacements = {
+            "customer_name": recipient_name,
+            "quote_amount": _amount(amount, currency),
+            "origin": shipment.get("origin") or "As provided in your request",
+            "destination": shipment.get("destination") or "As provided in your request",
+            "pickup_date": shipment.get("pickup_date") or "Not specified",
+            "delivery_date": shipment.get("delivery_date") or "Not specified",
+            "assumptions": assumptions,
+            "quote_reference": quotation.id,
+        }
+        text = custom_template
+        for key, value in replacements.items():
+            text = text.replace("{{" + key + "}}", str(value)).replace("{" + key + "}", str(value))
+        lines = text.splitlines()
     return {
         "to": rfq.customer_email,
         "subject": subject,

@@ -13,7 +13,13 @@ def log_load_activity(db: Session, load_id: str, action: str, actor: str = "syst
     db.add(LoadActivityLog(load_id=load_id, action=action, actor=actor, details=details or {}))
 
 
-def build_rate_confirmation_pdf(load: LoadRecord, carrier: CarrierRecord | None = None) -> bytes:
+def build_rate_confirmation_pdf(
+    load: LoadRecord,
+    carrier: CarrierRecord | None = None,
+    *,
+    broker_name: str | None = None,
+    shipper_name: str | None = None,
+) -> bytes:
     """FR-025: Generate standard Rate Confirmation PDF for carrier tender."""
     output = BytesIO()
     page = canvas.Canvas(output, pagesize=letter)
@@ -31,6 +37,8 @@ def build_rate_confirmation_pdf(load: LoadRecord, carrier: CarrierRecord | None 
         ("Status", load.status),
         ("Carrier", carrier.name if carrier else "Unassigned"),
         ("Carrier MC#", carrier.mc_number if carrier else "Pending"),
+        ("Broker", broker_name or "Not specified"),
+        ("Shipper", shipper_name or "Not specified"),
         ("FMCSA Verification", carrier.verification_status if carrier else "UNVERIFIED"),
         ("Origin", load.origin or "Not specified"),
         ("Destination", load.destination or "Not specified"),

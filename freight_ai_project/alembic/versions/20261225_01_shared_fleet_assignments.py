@@ -45,6 +45,14 @@ def upgrade():
         op.create_index("ix_truck_types_id", "truck_types", ["id"])
         op.create_index("ix_truck_types_code", "truck_types", ["code"])
 
+    # No earlier revision creates the shared-truck base tables, so create them on a fresh database.
+    if "trucks" not in tables:
+        from app.database import Base
+        from app.models import shared_truck  # noqa: F401  (registers the tables)
+
+        Base.metadata.create_all(bind)
+        return
+
     truck_columns = {col["name"] for col in inspector.get_columns("trucks")}
     if "logistics_company_id" not in truck_columns:
         op.add_column("trucks", sa.Column("logistics_company_id", sa.String(36), nullable=True))

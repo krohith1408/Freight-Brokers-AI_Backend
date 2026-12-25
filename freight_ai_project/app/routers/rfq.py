@@ -3,12 +3,15 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.config import settings
 from app.models.rfq import RFQDocument, RFQRecord
+from app.models.quotation import QuotationAuditLog, QuotationCalculation
 from app.schemas.rfq import RFQResponse, RFQListResponse, RFQUpdateQuoteRequest, RFQDashboardResponse
 from app.services.file_storage import FileStorageService
 from app.services.parsers.email_parser import EmailParser
@@ -24,6 +27,24 @@ from app.services.llm_rfq_extractor import active_provider as llm_provider, conf
 from app.services.local_nlp_rfq_extractor import extract as extract_rfq_with_local_nlp
 
 router = APIRouter(prefix="/rfq", tags=["RFQ Upload & Management"])
+
+
+class QuoteOutcomeUpdate(BaseModel):
+    outcome: str = Field(pattern="^(WON|LOST|PENDING)$")
+    notes: Optional[str] = None
+
+
+def _require_minimum_margin(quote_amount, carrier_cost, min_margin_percent=None):
+    if quote_amount is None:
+        raise HTTPException(422, "A quote amount is required before approval or delivery")
+    if carrier_cost is None or float(carrier_cost) <= 0:
+        raise HTTPException(422, "A positive carrier cost is required before approval or delivery")
+    amount = Decimal(str(quote_amount))
+    cost = Decimal(str(carrier_cost))
+    threshold = Decimal(str(min_margin_percent if min_margin_percent is not None else settings.MIN_MARGIN_PERCENT))
+    margin = ((amount - cost) / amount * Decimal("100")) if amount > 0 else Decimal("-100")
+    if margin < threshold:
+        raise HTTPException(422, f"Quote margin {margin:.2f}% is below the required {threshold:.2f}% floor")
 
 @router.post("/upload", response_model=RFQResponse, status_code=status.HTTP_201_CREATED)
 async def upload_rfq_file(
@@ -160,10 +181,10 @@ async def upload_rfq_file(
 async def upload_rfq_file_and_send(
     file: UploadFile = File(..., description="Upload PDF, email (.eml/.msg), text, or image file"),
     recipient_email: Optional[str] = Form(None, description="Optional override email (defaults to email found inside the document)"),
-    auto_send: bool = Form(True, description="Automatically approve and send quote email + PDF"),
+    auto_send: bool = Form(False, description="Deprecated; quotes require broker approval before sending"),
     db: Session = Depends(get_db),
 ):
-    """Upload a PDF/document/email/image, extract data (PDF/OCR + NLP + Ollama), predict vehicle, quote, and auto-send to customer email."""
+    """Upload a shipment request, extract and price it, then hold it for broker review."""
     from app.services.customer_service import enrich_customer_from_history
     from app.services.llm_rfq_extractor import extract_hybrid as extract_rfq_hybrid
     from app.services.quotation_automation import create_inbox_quotation, deliver_approved_quotation
@@ -290,10 +311,10 @@ async def upload_rfq_file_and_send(
 async def upload_csv_rfqs_and_send(
     file: UploadFile = File(..., description="Upload CSV file with customer RFQ rows"),
     recipient_email: Optional[str] = Form(None, description="Optional override destination email for all rows"),
-    auto_send: bool = Form(True, description="Auto-approve and send quote email + PDF per row"),
+    auto_send: bool = Form(False, description="Deprecated; quotes require broker approval before sending"),
     db: Session = Depends(get_db),
 ):
-    """Upload a CSV of RFQ records, predict vehicle, calculate quote (using imported rates/master data), and email each customer."""
+    """Upload a CSV of RFQ records, calculate draft quotes, and hold them for broker review."""
     import csv
     from io import StringIO
     from app.services.quotation_automation import create_inbox_quotation, deliver_approved_quotation
@@ -464,6 +485,7 @@ def list_rfqs(
     is_rfq: Optional[bool] = Query(None, description="Filter by is_rfq"),
     source_type: Optional[str] = Query(None, description="Filter by source (MANUAL_UPLOAD or SHARED_INBOX)"),
     customer_response_status: Optional[str] = Query(None, description="Filter by customer response state"),
+    search: Optional[str] = Query(None, min_length=2, max_length=120, description="Search customer, city, state, ZIP, or load reference"),
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db)
@@ -478,11 +500,46 @@ def list_rfqs(
         query = query.filter(RFQRecord.source_type == source_type.upper())
     if customer_response_status:
         query = query.filter(RFQRecord.customer_response_status == customer_response_status.upper())
+    if search:
+        pattern = f"%{search.strip()}%"
+        query = query.filter(or_(
+            RFQRecord.customer_name.ilike(pattern), RFQRecord.customer_company.ilike(pattern),
+            RFQRecord.customer_email.ilike(pattern), RFQRecord.origin_city.ilike(pattern),
+            RFQRecord.origin_state.ilike(pattern), RFQRecord.origin_zip.ilike(pattern),
+            RFQRecord.destination_city.ilike(pattern), RFQRecord.destination_state.ilike(pattern),
+            RFQRecord.destination_zip.ilike(pattern), RFQRecord.id.ilike(pattern),
+        ))
 
     total = query.count()
     items = query.order_by(RFQRecord.created_at.desc()).offset(skip).limit(limit).all()
 
     return RFQListResponse(total=total, items=items)
+
+
+@router.patch("/{rfq_id}/outcome")
+def update_quote_outcome(rfq_id: str, payload: QuoteOutcomeUpdate, db: Session = Depends(get_db)):
+    """FR-005: Let a broker record a quote as won, lost, or still pending."""
+    rfq_id = require_uuid(rfq_id, "rfq_id")
+    rfq = db.query(RFQRecord).filter(RFQRecord.id == rfq_id).first()
+    if rfq is None:
+        raise HTTPException(status_code=404, detail="RFQ not found")
+    response_status = {"WON": "ACCEPTED", "LOST": "DECLINED", "PENDING": "AWAITING_REPLY"}[payload.outcome]
+    rfq.customer_response_status = response_status
+    if payload.notes is not None:
+        rfq.broker_notes = payload.notes
+    latest = (db.query(QuotationCalculation)
+              .filter(QuotationCalculation.rfq_id == rfq.id)
+              .order_by(QuotationCalculation.created_at.desc())
+              .first())
+    if latest:
+        db.add(QuotationAuditLog(
+            quotation_id=latest.id,
+            action="OUTCOME_RECORDED",
+            actor="broker",
+            details={"outcome": payload.outcome, "notes": payload.notes},
+        ))
+    db.commit()
+    return {"rfq_id": rfq.id, "outcome": payload.outcome, "customer_response_status": response_status}
 
 @router.get("/{rfq_id}", response_model=RFQResponse)
 def get_rfq(rfq_id: str, db: Session = Depends(get_db)):
@@ -569,7 +626,7 @@ def reextract_rfq_with_llm(rfq_id: str, db: Session = Depends(get_db)):
     db.refresh(rfq)
     return rfq
 
-@router.put("/{rfq_id}/quote", response_model=RFQResponse)
+@router.put("/{rfq_id}/quote", response_model=RFQResponse, dependencies=[Depends(protect)])
 def update_broker_quote(
     rfq_id: str,
     update_data: RFQUpdateQuoteRequest,
@@ -698,6 +755,26 @@ def update_broker_quote(
         rfq.quote_breakdown = recalculated_breakdown
         if update_data.draft_quote_amount is None:
             rfq.draft_quote_amount = recalculated_breakdown["pricing_recommendations"]["recommended_quote"]
+
+    if update_data.status and update_data.status.upper() == "APPROVED":
+        pricing_result = (rfq.quote_breakdown or {}).get("pricing_recommendations") or {}
+        _require_minimum_margin(
+            rfq.draft_quote_amount,
+            (rfq.quote_breakdown or {}).get("carrier_cost_total"),
+            pricing_result.get("min_margin_percent"),
+        )
+
+    latest_quote = (db.query(QuotationCalculation)
+                    .filter(QuotationCalculation.rfq_id == rfq.id)
+                    .order_by(QuotationCalculation.created_at.desc())
+                    .first())
+    if latest_quote:
+        db.add(QuotationAuditLog(
+            quotation_id=latest_quote.id,
+            action="RFQ_REVIEW_EDITED",
+            actor="broker",
+            details={"fields": list(update_data.model_dump(exclude_unset=True)), "rfq_status": rfq.status},
+        ))
 
     db.commit()
     db.refresh(rfq)
@@ -919,6 +996,7 @@ def send_customer_quote(rfq_id: str, db: Session = Depends(get_db)):
     breakdown = QuoteService.calculate_detailed_quote(rfq_data)
     if not breakdown:
         raise HTTPException(status_code=422, detail="Cannot send quote: origin and destination are required.")
+    _require_minimum_margin(rfq.draft_quote_amount, breakdown.get("carrier_cost_total"))
     draft = _customer_quote_email(rfq, breakdown)
     if settings.EMAIL_CELERY_ENABLED:
         from email_queue.tasks import send_rfq_quote

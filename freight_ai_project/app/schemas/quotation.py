@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class QuotationReviewRequest(BaseModel):
     quote_amount: Optional[Decimal] = Field(default=None, gt=0)
+    carrier_cost_amount: Optional[Decimal] = Field(default=None, ge=0)
     broker_notes: Optional[str] = None
 
 

@@ -2,11 +2,12 @@
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.config import settings
 from app.models.operations import CustomerFeedback, LeadCapture, LoadRecord, PilotOnboarding
 from app.models.quotation import QuotationCalculation
 from app.models.rfq import RFQRecord
@@ -35,7 +36,7 @@ class LeadCreateRequest(BaseModel):
     company: Optional[str] = None
     source: str = "website"
     referral_code: Optional[str] = None
-    consent_given: bool = True
+    consent_given: bool = False
 
 
 class PilotCreateRequest(BaseModel):
@@ -118,6 +119,17 @@ def get_rfq_checklist():
     }
 
 
+@router.get("/tools/rfq-checklist.txt")
+def download_rfq_checklist():
+    checklist = get_rfq_checklist()
+    content = "\n".join([checklist["title"], ""] + [f"[ ] {item}" for item in checklist["required_fields"]])
+    return Response(
+        content=content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="freight-rfq-checklist.txt"'},
+    )
+
+
 @router.get("/trial-terms")
 def get_trial_terms():
     """FR-054: Transparent trial limits, billing, and privacy terms."""
@@ -133,6 +145,8 @@ def get_trial_terms():
 @router.post("/leads", status_code=201)
 def capture_lead(payload: LeadCreateRequest, db: Session = Depends(get_db)):
     """FR-074, FR-077: Consent-based demo lead capture with referral attribution."""
+    if not payload.consent_given:
+        raise HTTPException(status_code=422, detail="Explicit consent is required before saving lead details")
     lead = LeadCapture(**payload.model_dump())
     db.add(lead)
     db.commit()
@@ -158,7 +172,7 @@ def get_usage_metering(db: Session = Depends(get_db)):
     quotes_count = db.query(QuotationCalculation).count()
     sent_quotes_count = db.query(QuotationCalculation).filter(QuotationCalculation.status == "SENT").count()
     loads_count = db.query(LoadRecord).count()
-    # Local Ollama inference has near-zero variable API cost ($0.00); hosted fallback estimate ~$0.01/quote
+    # Evidence-backed RFQs are counted here; cost remains a configured estimate until provider token usage is recorded.
     ollama_quotes = db.query(RFQRecord).filter(RFQRecord.evidence_map.isnot(None)).count()
     return {
         "emails_synced": emails_count,
@@ -166,7 +180,9 @@ def get_usage_metering(db: Session = Depends(get_db)):
         "quotes_calculated": quotes_count,
         "quotes_sent": sent_quotes_count,
         "loads_created": loads_count,
-        "estimated_ai_cost_per_quote_usd": 0.0,
+        "estimated_ai_cost_per_quote_usd": settings.ESTIMATED_AI_COST_PER_QUOTE_USD,
+        "estimated_ai_cost_total_usd": round(quotes_count * settings.ESTIMATED_AI_COST_PER_QUOTE_USD, 2),
+        "ai_cost_basis": "configured_estimate_not_provider_billing",
         "active_rfq_records_with_evidence": ollama_quotes,
     }
 

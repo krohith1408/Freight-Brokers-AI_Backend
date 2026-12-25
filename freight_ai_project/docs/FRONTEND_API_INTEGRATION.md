@@ -375,7 +375,7 @@ Full response fields, examples, data coverage and errors are in [Freight quotati
 
 The background worker starts the quote pipeline after syncing a new email RFQ; the frontend does not call calculate/send to trigger it. By default it polls immediately at startup and every 10 seconds.
 
-- A quote-ready RFQ requires a valid customer email and phone, origin and destination (city/state is sufficient; ZIP/postal codes are optional), pickup date, commodity/item, supported equipment, positive weight, and a calculated total. The engine uses exact lane costs when available; otherwise it can estimate distance and costs from master ZIP coordinates, master lane cost-per-mile benchmarks, and master diesel data. Estimate-based quotes are labeled in the customer email/PDF and may be automatically emailed when the other RFQ checks pass.
+- A quote-ready RFQ requires a valid customer email and phone, origin and destination (city/state is sufficient; ZIP/postal codes are optional), pickup date, commodity/item, supported equipment, positive weight, and a calculated total. The engine uses exact lane costs when available; otherwise it can estimate distance and costs from master ZIP coordinates, master lane cost-per-mile benchmarks, and master diesel data. Estimate-based quotes are labeled in the customer email/PDF. Every quote stays pending for broker approval before it can be sent.
 - `POST /api/quotations/calculate/{rfq_id}` on a Shared Inbox RFQ also resumes this automatic workflow when needed; it returns the saved calculation and does not send duplicates. A manual-upload RFQ remains in review.
 - Spam/Junk/Trash-folder RFQs are always held for broker review.
 - Missing customer email/phone, origin/destination, pickup date, commodity/item, supported equipment, positive weight, or an unresolved location keeps the RFQ `PENDING_REVIEW`. Exact lane cost is not required when a master-data benchmark estimate can be calculated. Special requirements receive labeled estimates when no exact accessorial price exists. ZIP/postal codes are not required when city and state are present. The calculation's `result.automatic_workflow.mandatory_missing_fields` tells the UI what needs review.
@@ -480,7 +480,7 @@ Keep `rfq_id` and current `quotation_id` in frontend state. Calculate on user ac
 - Protected APIs require a non-empty server `API_SECRET_KEY`.
 - Inbox actions require valid IMAP settings, provider folders, and configured app-password/OAuth access.
 - Automatic inbox polling uses `EMAIL_AUTO_SYNC_ENABLED=True` and `EMAIL_SYNC_INTERVAL_SECONDS=10` by default. It runs inside each API worker; run one Uvicorn worker when this in-process poller is enabled.
-- Automatic complete-RFQ email sending is controlled by `AUTO_SEND_COMPLETE_RFQ_QUOTES=True`; set it to false to hold all new quotes for broker approval.
+- New quotes remain pending for broker review. A broker must approve the quote and use the explicit send endpoint; `AUTO_SEND_COMPLETE_RFQ_QUOTES` does not bypass approval.
 - Email send requires SMTP configuration and valid provider authentication.
 - Versioned quote history and customer reply tracking use Alembic revision `20261121_05`. Apply pending migrations to the configured local PostgreSQL database using `python3 -m alembic upgrade head`.
 - Start the API with `uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload` for local development.

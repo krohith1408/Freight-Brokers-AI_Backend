@@ -1,6 +1,6 @@
 """Automatic RFQ quote creation, delivery, and customer reply tracking."""
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -101,6 +101,9 @@ def _auto_send_missing(
         missing.append("mail_folder_requires_broker_review")
     if not settings.AUTO_SEND_COMPLETE_RFQ_QUOTES:
         missing.append("automatic_sending_disabled")
+    # Approval is a separate, authenticated broker action. This gate is never
+    # removed by an environment flag or by complete extraction/pricing data.
+    missing.append("human_approval_required")
     return list(dict.fromkeys(missing))
 
 
@@ -116,6 +119,14 @@ def _lookup_imported_lane_rate(db: Session, rfq: RFQRecord) -> dict | None:
     d_city = (rfq.destination_city or "").strip().casefold()
     d_state = (rfq.destination_state or "").strip().casefold()
 
+    normalized_equipment = (rfq.equipment_type or "").strip().casefold().replace(" ", "_")
+    pickup = None
+    if rfq.pickup_date:
+        try:
+            pickup = date.fromisoformat(str(rfq.pickup_date)[:10])
+        except ValueError:
+            pickup = None
+    matches = []
     for row in rows:
         zip_match = o_zip and d_zip and (row.origin_zip or "").strip() == o_zip and (row.destination_zip or "").strip() == d_zip
         city_match = (
@@ -125,18 +136,32 @@ def _lookup_imported_lane_rate(db: Session, rfq: RFQRecord) -> dict | None:
             and (row.destination_city or "").strip().casefold() == d_city
             and (row.destination_state or "").strip().casefold() == d_state
         )
+        row_equipment = (row.equipment_type or "").strip().casefold().replace(" ", "_")
+        if normalized_equipment and row_equipment != normalized_equipment:
+            continue
+        effective = None
+        if row.effective_date:
+            try:
+                effective = date.fromisoformat(str(row.effective_date)[:10])
+            except ValueError:
+                continue
+            if pickup and effective > pickup:
+                continue
         if zip_match or city_match:
-            return {
-                "carrier_cost": row.carrier_cost,
-                "customer_rate": row.customer_rate,
-                "equipment_type": row.equipment_type,
-                "effective_date": row.effective_date,
-            }
-    return None
+            matches.append((effective or date.min, row))
+    if not matches:
+        return None
+    _, row = max(matches, key=lambda item: item[0])
+    return {
+        "carrier_cost": row.carrier_cost,
+        "customer_rate": row.customer_rate,
+        "equipment_type": row.equipment_type,
+        "effective_date": row.effective_date,
+    }
 
 
 def create_inbox_quotation(
-    db: Session, rfq: RFQRecord, allow_auto_send: bool = True
+    db: Session, rfq: RFQRecord, allow_auto_send: bool = False
 ) -> tuple[QuotationCalculation, bool]:
     """Persist a calculation; return whether all auto-send gates are satisfied."""
     imported_rate = _lookup_imported_lane_rate(db, rfq)
@@ -156,13 +181,52 @@ def create_inbox_quotation(
         )
     expiry_hours = customer_rule.quote_expiry_hours if customer_rule else settings.DEFAULT_QUOTE_EXPIRY_HOURS
     min_margin = customer_rule.min_margin_percent if customer_rule else settings.MIN_MARGIN_PERCENT
+    pricing = result.setdefault("pricing", {})
+    carrier_cost = (result.get("cost_breakdown") or {}).get("carrier_cost_total")
+    if customer_rule and carrier_cost is not None and float(carrier_cost) > 0:
+        cost = Decimal(str(carrier_cost))
+        markup_target = cost * (Decimal("1") + Decimal(str(customer_rule.default_markup_percent)) / Decimal("100"))
+        margin_floor = cost / (Decimal("1") - Decimal(str(min_margin)) / Decimal("100"))
+        final_target = max(markup_target, margin_floor).quantize(Decimal("0.01"))
+        pricing["recommended_quote"] = float(final_target)
+        pricing["customer_markup_percent"] = customer_rule.default_markup_percent
+        pricing["pricing_source"] = "customer_rule_markup_and_margin_floor"
+    elif imported_rate:
+        pricing["pricing_source"] = "imported_lane_rate"
+    else:
+        pricing["pricing_source"] = "freight_engine"
+    pricing["rate_source"] = "lane_rate_history_csv" if imported_rate else (result.get("pricing") or {}).get("rate_source", "freight_engine")
+    if imported_rate:
+        pricing["rate_effective_date"] = imported_rate.get("effective_date")
     valid_until = (datetime.now(timezone.utc) + timedelta(hours=expiry_hours)).strftime("%Y-%m-%d %H:%M UTC")
-    result.setdefault("pricing", {})["valid_until"] = valid_until
-    result["pricing"]["min_margin_percent"] = min_margin
+    pricing["valid_until"] = valid_until
+    pricing["min_margin_percent"] = min_margin
     if customer_rule and customer_rule.assumptions_text:
-        result["pricing"]["assumptions_text"] = customer_rule.assumptions_text
+        pricing["assumptions_text"] = customer_rule.assumptions_text
     if customer_rule and customer_rule.email_template:
-        result["pricing"]["custom_email_template"] = customer_rule.email_template
+        pricing["custom_email_template"] = customer_rule.email_template
+
+    shipment_text = " ".join(str(value or "") for value in (
+        rfq.raw_text, rfq.special_requirements, rfq.commodity, rfq.item_transport,
+    )).casefold()
+    review_flags = []
+    if re.search(r"\b(?:multi[- ]?stop|multiple stops|additional stop|second stop|stop\s*[2-9])\b", shipment_text):
+        review_flags.append("MULTI_STOP")
+    accessorial_terms = {
+        "DETENTION": r"\bdetention\b",
+        "LAYOVER": r"\blayover\b",
+        "LUMPER": r"\blumper\b",
+        "LIFTGATE": r"\blift ?gate\b",
+        "INSIDE_DELIVERY": r"\binside (?:delivery|pickup)\b",
+        "RESIDENTIAL": r"\bresidential\b",
+        "HAZMAT": r"\b(?:hazmat|hazardous materials?)\b",
+        "TEMPERATURE_CONTROL": r"\b(?:temperature[- ]controlled|refrigerated|reefer)\b",
+    }
+    for flag, pattern in accessorial_terms.items():
+        if re.search(pattern, shipment_text):
+            review_flags.append(flag)
+    if review_flags:
+        pricing["broker_review_flags"] = review_flags
 
     duplicate_of = detect_duplicate_rfq(db, rfq)
     mandatory_missing = _auto_send_missing(
@@ -194,29 +258,15 @@ def create_inbox_quotation(
         recommended_amount=Decimal(str(pricing["recommended_quote"])) if pricing.get("recommended_quote") is not None else None,
         carrier_cost_amount=Decimal(str(carrier_cost)) if carrier_cost is not None else None,
         currency="USD",
-        automatic_send=not mandatory_missing,
+        automatic_send=False,
         calculated_at=datetime.now(timezone.utc),
     )
     db.add(quote)
     db.flush()
     rfq.quote_breakdown = result
-    if mandatory_missing:
-        rfq.status = "PENDING_REVIEW"
-        _audit(db, quote, "CALCULATED_REVIEW_REQUIRED", {"mandatory_missing_fields": mandatory_missing})
-        return quote, False
-
-    amount = Decimal(str(pricing["recommended_quote"])).quantize(Decimal("0.01"))
-    quote.status = "APPROVED"
-    quote.approved_amount = amount
-    quote.approved_at = datetime.now(timezone.utc)
-    rfq.status = "APPROVED"
-    rfq.draft_quote_amount = float(amount)
-    rfq.quote_currency = "USD"
-    result["pricing"]["quote_amount"] = float(amount)
-    quote.result = result
-    rfq.quote_breakdown = result
-    _audit(db, quote, "AUTO_APPROVED", {"approved_amount": float(amount), "currency": "USD"})
-    return quote, True
+    rfq.status = "PENDING_REVIEW"
+    _audit(db, quote, "CALCULATED_REVIEW_REQUIRED", {"mandatory_missing_fields": mandatory_missing})
+    return quote, False
 
 
 def deliver_approved_quotation(
@@ -231,6 +281,8 @@ def deliver_approved_quotation(
     """Send approved customer total and PDF; persist status only after SMTP succeeds."""
     if quote.status != "APPROVED" or quote.approved_amount is None:
         raise MailSendError("Quotation is not approved for delivery")
+    if quote.automatic_send:
+        raise MailSendError("Automatic quote delivery is disabled; approve the quote through broker review first")
     if rfq.source_type == "SIMULATOR":
         email = (rfq.customer_email or "").strip().casefold()
         source = rfq.source_email

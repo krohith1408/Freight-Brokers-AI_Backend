@@ -14,6 +14,7 @@ from app.database import Base
 import app.models.rfq  # ensure models are loaded
 import app.models.quotation  # ensure quotation models are loaded
 import app.models.maps  # ensure map models are loaded
+import app.models.operations  # ensure operations models are loaded
 import email_extractor.models  # ensure mailbox models are loaded
 
 # this is the Alembic Config object, which provides

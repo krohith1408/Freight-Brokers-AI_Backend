@@ -44,7 +44,7 @@ def test_known_lane_uses_master_data_cost_and_osrm_distance():
     QuoteService._master_route_rows = None
     breakdown = QuoteService.calculate_detailed_quote(_known_lane())
     assert breakdown["road_miles"] == 1443.12
-    assert breakdown["distance_source"] == "OSRM / OpenStreetMap / DOT Highway Circuity"
+    assert breakdown["distance_source"] == "OSRM / OpenStreetMap live road route"
     assert breakdown["pricing_source"] == "master_data/master_freight_costs.csv"
     assert breakdown["pricing_recommendations"]["recommended_quote"] == 3384.26
 

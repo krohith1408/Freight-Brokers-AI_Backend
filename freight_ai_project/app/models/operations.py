@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime
 from sqlalchemy import (
-    Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text
+    Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 )
 from sqlalchemy.orm import relationship
 
@@ -99,6 +99,20 @@ class CustomerPricingRule(Base):
     quote_expiry_hours = Column(Integer, default=48, nullable=False)
     email_template = Column(Text, nullable=True)
     assumptions_text = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class CustomerContact(Base):
+    __tablename__ = "customer_contacts"
+    __table_args__ = (UniqueConstraint("customer_rule_id", "email", name="uq_customer_contact_rule_email"),)
+
+    id = Column(String(36), primary_key=True, default=_uuid, index=True)
+    customer_rule_id = Column(String(36), ForeignKey("customer_pricing_rules.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    email = Column(String(255), nullable=False)
+    phone = Column(String(50), nullable=True)
+    title = Column(String(100), nullable=True)
+    is_primary = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 

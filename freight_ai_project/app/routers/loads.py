@@ -1,18 +1,22 @@
 """Load & Carrier execution routes (FR-023 to FR-029)."""
 from datetime import datetime
 from pathlib import Path
+import re
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from sqlalchemy import or_
 
 from app.config import settings
 from app.database import get_db
-from app.models.operations import CarrierRecord, LoadActivityLog, LoadRecord
+from app.models.operations import AgencySettings, CarrierRecord, LoadActivityLog, LoadRecord
 from app.models.quotation import QuotationCalculation
 from app.models.rfq import RFQRecord
 from app.services.load_service import build_rate_confirmation_pdf, log_load_activity
+from app.services.parsers.ocr_service import OCRService
+from app.services.parsers.pdf_parser import PDFParser
 
 router = APIRouter(prefix="/api/v1", tags=["Loads & Carriers"])
 
@@ -109,11 +113,18 @@ def create_load_from_quote(quotation_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/loads")
-def list_loads(status: Optional[str] = None, db: Session = Depends(get_db)):
+def list_loads(status: Optional[str] = None, search: Optional[str] = None, db: Session = Depends(get_db)):
     """FR-024: Load status board."""
     q = db.query(LoadRecord)
     if status:
         q = q.filter(LoadRecord.status == status)
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        q = q.filter(or_(
+            LoadRecord.id.ilike(pattern), LoadRecord.rfq_id.ilike(pattern),
+            LoadRecord.origin.ilike(pattern), LoadRecord.destination.ilike(pattern),
+            LoadRecord.equipment_type.ilike(pattern), LoadRecord.commodity.ilike(pattern),
+        ))
     return q.order_by(LoadRecord.created_at.desc()).all()
 
 
@@ -134,7 +145,12 @@ def update_load_status(load_id: str, payload: LoadStatusUpdate, db: Session = De
         load.carrier_rate = payload.carrier_rate
     old_status = load.status
     load.status = payload.status
-    log_load_activity(db, load.id, "STATUS_CHANGED", payload.actor, {"from": old_status, "to": payload.status})
+    log_load_activity(db, load.id, "STATUS_CHANGED", payload.actor, {
+        "from": old_status,
+        "to": payload.status,
+        "carrier_id": load.carrier_id,
+        "carrier_rate": load.carrier_rate,
+    })
     db.commit()
     db.refresh(load)
     return load
@@ -147,7 +163,14 @@ def download_rate_confirmation(load_id: str, db: Session = Depends(get_db)):
     if not load:
         raise HTTPException(404, "Load not found")
     carrier = db.query(CarrierRecord).filter_by(id=load.carrier_id).first() if load.carrier_id else None
-    pdf_bytes = build_rate_confirmation_pdf(load, carrier)
+    rfq = db.query(RFQRecord).filter_by(id=load.rfq_id).first() if load.rfq_id else None
+    agency = db.query(AgencySettings).first()
+    pdf_bytes = build_rate_confirmation_pdf(
+        load,
+        carrier,
+        broker_name=agency.company_name if agency else None,
+        shipper_name=(rfq.customer_company or rfq.customer_name) if rfq else None,
+    )
     log_load_activity(db, load.id, "RATE_CON_GENERATED", "broker")
     db.commit()
     return Response(
@@ -176,6 +199,29 @@ async def upload_pod(
     dest = pod_dir / f"{load.id}_{safe_name}"
     dest.write_bytes(await file.read())
 
+    inferred_weight = None
+    if delivered_weight_lbs is None:
+        try:
+            suffix = dest.suffix.lower()
+            if suffix == ".pdf":
+                pod_text = PDFParser.parse_pdf_file(str(dest)).get("full_text", "")
+            elif suffix in {".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp"}:
+                pod_text = OCRService.extract_text_from_image(str(dest)).get("text", "")
+            else:
+                pod_text = ""
+            match = re.search(
+                r"\b(?:delivered\s+weight|actual\s+weight|gross\s+weight|weight)\s*[:#-]?\s*([\d,]+(?:\.\d+)?)\s*(?:lbs?|pounds?)\b",
+                pod_text,
+                re.IGNORECASE,
+            )
+            if match:
+                inferred_weight = float(match.group(1).replace(",", ""))
+        except Exception:
+            # A damaged/unreadable POD is retained for broker review; it must
+            # not prevent the upload from being recorded.
+            inferred_weight = None
+    delivered_weight_lbs = delivered_weight_lbs if delivered_weight_lbs is not None else inferred_weight
+
     mismatch = False
     if delivered_weight_lbs is not None and load.weight_lbs is not None:
         if abs(float(delivered_weight_lbs) - float(load.weight_lbs)) > (0.05 * float(load.weight_lbs)):
@@ -186,7 +232,13 @@ async def upload_pod(
     load.pod_mismatch_flag = mismatch
     load.pod_notes = notes
     load.status = "EXCEPTION" if mismatch else "POD_RECEIVED"
-    log_load_activity(db, load.id, "POD_UPLOADED", "broker", {"filename": safe_name, "mismatch": mismatch})
+    log_load_activity(db, load.id, "POD_UPLOADED", "broker", {
+        "filename": safe_name,
+        "mismatch": mismatch,
+        "delivered_weight_lbs": delivered_weight_lbs,
+        "weight_source": "manual" if inferred_weight is None else "document_ocr",
+        "notes": notes,
+    })
     db.commit()
     db.refresh(load)
     return load

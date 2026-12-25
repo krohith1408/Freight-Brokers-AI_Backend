@@ -17,8 +17,26 @@ from email_extractor.api.routes import router as email_router
 from email_extractor.api.nlp_routes import router as nlp_email_router
 import email_extractor.models  # register email tables with SQLAlchemy metadata
 from email_extractor.services.background_sync import email_sync_loop, mailbox_credentials_ready
+from app.database import SessionLocal
+from app.services.retention import purge_expired_data
 
 logger = logging.getLogger(__name__)
+
+
+def _run_retention_once():
+    with SessionLocal() as db:
+        return purge_expired_data(db)
+
+
+async def _retention_loop():
+    while True:
+        try:
+            counts = await asyncio.to_thread(_run_retention_once)
+            if any(counts.values()):
+                logger.info("Expired data cleanup removed %s", counts)
+        except Exception:
+            logger.exception("Scheduled expired data cleanup failed")
+        await asyncio.sleep(24 * 60 * 60)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -29,6 +47,7 @@ async def lifespan(app: FastAPI):
         logger.warning("Could not auto-create database tables: %s", e)
 
     sync_task = None
+    retention_task = asyncio.create_task(_retention_loop(), name="data-retention-cleanup")
     if settings.EMAIL_AUTO_SYNC_ENABLED:
         if settings.EMAIL_CELERY_ENABLED:
             logger.info("Email inbox/reply polling is delegated to the Celery Beat service")
@@ -52,6 +71,11 @@ async def lifespan(app: FastAPI):
                 await sync_task
             except asyncio.CancelledError:
                 pass
+        retention_task.cancel()
+        try:
+            await retention_task
+        except asyncio.CancelledError:
+            pass
 
 app = FastAPI(
     title=settings.PROJECT_NAME,

@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     FLATBED_SURCHARGE_PER_MILE: float = 0.40
     MIN_MARGIN_PERCENT: float = 8.0
     DEFAULT_QUOTE_EXPIRY_HOURS: int = 48
+    BROKER_EMAIL_SIGNATURE: str = "Freight Quotes Team"
+    BROKER_NOTIFICATION_EMAIL: str = ""
+    ESTIMATED_AI_COST_PER_QUOTE_USD: float = 0.01
 
     # Shared inbox settings. Use an app password where the provider requires one.
     INBOX_IMAP_HOST: str = ""
@@ -68,7 +71,8 @@ class Settings(BaseSettings):
     EMAIL_SYNC_INTERVAL_SECONDS: int = 10
     CELERY_BROKER_URL: str = "amqp://guest:guest@localhost:5672//"
     CELERY_RESULT_BACKEND: str = "rpc://"
-    AUTO_SEND_COMPLETE_RFQ_QUOTES: bool = True
+    # Quotes remain drafts until a broker explicitly approves and sends them.
+    AUTO_SEND_COMPLETE_RFQ_QUOTES: bool = False
     FETCH_UNREAD_ONLY: bool = False
     DOWNLOAD_ATTACHMENTS: bool = True
     ATTACHMENT_DIRECTORY: str = os.path.join(BASE_DIR, "extracted_data", "attachments")
@@ -94,12 +98,11 @@ class Settings(BaseSettings):
         if provider == "outlook":
             if self.IMAP_HOST == "imap.gmail.com": self.IMAP_HOST = "outlook.office365.com"
             if self.SMTP_HOST == "smtp.gmail.com": self.SMTP_HOST = "smtp-mail.outlook.com"
+            if self.EMAIL_SYNC_FOLDERS == "INBOX,[Gmail]/Spam": self.EMAIL_SYNC_FOLDERS = "INBOX,Junk Email"
         elif provider in {"microsoft365", "office365"}:
             if self.IMAP_HOST == "imap.gmail.com": self.IMAP_HOST = "outlook.office365.com"
             if self.SMTP_HOST == "smtp.gmail.com": self.SMTP_HOST = "smtp.office365.com"
             if self.EMAIL_SYNC_FOLDERS == "INBOX,[Gmail]/Spam": self.EMAIL_SYNC_FOLDERS = "INBOX,Junk Email"
-        elif provider == "outlook" and self.EMAIL_SYNC_FOLDERS == "INBOX,[Gmail]/Spam":
-            self.EMAIL_SYNC_FOLDERS = "INBOX,Junk Email"
         return self
 
     model_config = SettingsConfigDict(

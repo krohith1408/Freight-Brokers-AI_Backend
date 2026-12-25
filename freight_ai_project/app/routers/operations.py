@@ -1,6 +1,6 @@
 """MVP Operations routes: Rate CSV import, Customer Rules, Exceptions, Drafts, RBAC, Retention, and CSV Export."""
 import csv
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 from typing import Optional
 
@@ -17,6 +17,7 @@ from app.models.operations import (
     CarrierRecord,
     CommunicationDraft,
     CustomerPricingRule,
+    CustomerContact,
     LaneRateHistory,
     LoadRecord,
 )
@@ -24,6 +25,7 @@ from app.models.quotation import QuotationCalculation
 from app.models.rfq import RFQRecord
 from app.services.quotation_automation import deliver_approved_quotation
 from email_extractor.services.smtp_service import MailSendError, send_email
+from email_extractor.api.routes import protect
 
 router = APIRouter(prefix="/api/v1", tags=["Operations & Platform"])
 
@@ -31,9 +33,9 @@ router = APIRouter(prefix="/api/v1", tags=["Operations & Platform"])
 class CustomerRuleUpsert(BaseModel):
     customer_email: str
     company_name: Optional[str] = None
-    min_margin_percent: float = 8.0
-    default_markup_percent: float = 12.0
-    quote_expiry_hours: int = 48
+    min_margin_percent: float = Field(default=8.0, ge=0, lt=100)
+    default_markup_percent: float = Field(default=12.0, ge=0, le=500)
+    quote_expiry_hours: int = Field(default=48, ge=1, le=8760)
     email_template: Optional[str] = None
     assumptions_text: Optional[str] = None
 
@@ -43,8 +45,8 @@ class DraftCreate(BaseModel):
     load_id: Optional[str] = None
     draft_type: str = Field(pattern="^(FOLLOW_UP|CUSTOMER_STATUS|CARRIER_OUTREACH|ESCALATION)$")
     recipient_email: str
-    subject: str
-    body: str
+    subject: Optional[str] = None
+    body: Optional[str] = None
     exception_reason: Optional[str] = None
     assigned_owner: Optional[str] = None
 
@@ -53,9 +55,9 @@ class AgencySetupRequest(BaseModel):
     company_name: str
     admin_email: str
     admin_name: str
-    retention_days: int = 365
-    min_margin_percent: float = 8.0
-    default_quote_expiry_hours: int = 48
+    retention_days: int = Field(default=365, ge=1, le=3650)
+    min_margin_percent: float = Field(default=8.0, ge=0, lt=100)
+    default_quote_expiry_hours: int = Field(default=48, ge=1, le=8760)
 
 
 class AgencyUserCreate(BaseModel):
@@ -68,8 +70,16 @@ class RetentionUpdate(BaseModel):
     retention_days: int = Field(ge=1, le=3650)
 
 
+class CustomerContactUpsert(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    email: str = Field(min_length=3, max_length=255)
+    phone: Optional[str] = None
+    title: Optional[str] = None
+    is_primary: bool = False
+
+
 def _require_admin(x_user_role: Optional[str] = Header(default=None, alias="X-User-Role")):
-    if x_user_role and x_user_role.upper() not in {"ADMIN"}:
+    if not x_user_role or x_user_role.strip().upper() != "ADMIN":
         raise HTTPException(403, "Admin role required for this action")
 
 
@@ -144,6 +154,32 @@ def list_customer_rules(db: Session = Depends(get_db)):
     return db.query(CustomerPricingRule).order_by(CustomerPricingRule.created_at.desc()).all()
 
 
+@router.get("/customers/{customer_email}/contacts", dependencies=[Depends(protect)])
+def list_customer_contacts(customer_email: str, db: Session = Depends(get_db)):
+    rule = db.query(CustomerPricingRule).filter(func.lower(CustomerPricingRule.customer_email) == customer_email.strip().casefold()).first()
+    if not rule:
+        raise HTTPException(404, "Customer not found")
+    return db.query(CustomerContact).filter_by(customer_rule_id=rule.id).order_by(CustomerContact.is_primary.desc(), CustomerContact.name.asc()).all()
+
+
+@router.post("/customers/{customer_email}/contacts", status_code=201, dependencies=[Depends(protect)])
+def add_customer_contact(customer_email: str, payload: CustomerContactUpsert, db: Session = Depends(get_db)):
+    rule = db.query(CustomerPricingRule).filter(func.lower(CustomerPricingRule.customer_email) == customer_email.strip().casefold()).first()
+    if not rule:
+        raise HTTPException(404, "Customer not found; create its customer rule first")
+    email_norm = payload.email.strip().casefold()
+    contact = db.query(CustomerContact).filter_by(customer_rule_id=rule.id, email=email_norm).first()
+    if contact:
+        raise HTTPException(409, "Customer contact email already exists")
+    if payload.is_primary:
+        db.query(CustomerContact).filter_by(customer_rule_id=rule.id, is_primary=True).update({"is_primary": False})
+    contact = CustomerContact(customer_rule_id=rule.id, email=email_norm, **payload.model_dump(exclude={"email"}))
+    db.add(contact)
+    db.commit()
+    db.refresh(contact)
+    return contact
+
+
 @router.get("/exceptions")
 def get_exception_inbox(follow_up_hours: int = 24, db: Session = Depends(get_db)):
     """FR-030, FR-033, FR-034: Surface unanswered quotes, pending escalations, and POD exceptions."""
@@ -164,6 +200,23 @@ def get_exception_inbox(follow_up_hours: int = 24, db: Session = Depends(get_db)
         .filter((LoadRecord.status == "EXCEPTION") | (LoadRecord.pod_mismatch_flag.is_(True)))
         .all()
     )
+    execution_loads = db.query(LoadRecord).filter(LoadRecord.status.notin_(("POD_RECEIVED", "CANCELLED"))).all()
+    late_pickups = []
+    missing_pods = []
+    unknown_etas = []
+    today = date.today()
+    for load in execution_loads:
+        pickup = None
+        try:
+            pickup = date.fromisoformat(str(load.pickup_date)[:10]) if load.pickup_date else None
+        except ValueError:
+            pass
+        if pickup and pickup < today and load.status in {"DRAFT", "TENDERED", "DISPATCHED"}:
+            late_pickups.append({"load_id": load.id, "pickup_date": load.pickup_date, "status": load.status})
+        if load.status == "DELIVERED" and not load.pod_path:
+            missing_pods.append({"load_id": load.id, "status": load.status})
+        if load.status == "IN_TRANSIT" and not load.delivery_date:
+            unknown_etas.append({"load_id": load.id, "status": load.status})
     return {
         "follow_up_reminders": [{"rfq_id": r.id, "customer_email": r.customer_email, "quote_sent_at": r.quote_sent_at} for r in unanswered],
         "broker_escalations": [
@@ -175,19 +228,82 @@ def get_exception_inbox(follow_up_hours: int = 24, db: Session = Depends(get_db)
             for r in escalations
         ],
         "load_exceptions": [{"load_id": l.id, "status": l.status, "pod_mismatch_flag": l.pod_mismatch_flag} for l in load_exceptions],
+        "late_pickups": late_pickups,
+        "missing_pods": missing_pods,
+        "unknown_etas": unknown_etas,
     }
+
+
+@router.post("/exceptions/notify", dependencies=[Depends(protect)])
+def send_exception_notification(follow_up_hours: int = 24, db: Session = Depends(get_db)):
+    """FR-030: Send the configured broker an on-demand reminder digest."""
+    recipient = settings.BROKER_NOTIFICATION_EMAIL.strip()
+    if not recipient:
+        raise HTTPException(503, "Set BROKER_NOTIFICATION_EMAIL to enable broker reminder notifications")
+    inbox = get_exception_inbox(follow_up_hours=follow_up_hours, db=db)
+    lines = ["FreightIQ operational reminder digest", ""]
+    for label, key in (
+        ("Customer follow-ups", "follow_up_reminders"),
+        ("Broker escalations", "broker_escalations"),
+        ("Load exceptions", "load_exceptions"),
+        ("Late pickups", "late_pickups"),
+        ("Missing PODs", "missing_pods"),
+        ("Loads with unknown ETA", "unknown_etas"),
+    ):
+        items = inbox.get(key) or []
+        lines.append(f"{label}: {len(items)}")
+        for item in items:
+            lines.append(f"- {item}")
+    try:
+        send_email([recipient], "FreightIQ reminder digest", "\n".join(lines))
+    except MailSendError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {"sent": True, "recipient": recipient, "reminder_counts": {key: len(inbox.get(key) or []) for key in (
+        "follow_up_reminders", "broker_escalations", "load_exceptions", "late_pickups", "missing_pods", "unknown_etas",
+    )}}
 
 
 @router.post("/communications/draft", status_code=201)
 def create_communication_draft(payload: DraftCreate, db: Session = Depends(get_db)):
     """FR-031, FR-032, FR-034: Create an approval-required follow-up, customer, carrier, or escalation draft."""
+    rfq = db.query(RFQRecord).filter_by(id=payload.rfq_id).first() if payload.rfq_id else None
+    load = db.query(LoadRecord).filter_by(id=payload.load_id).first() if payload.load_id else None
+    subject = payload.subject
+    body = payload.body
+    if not body:
+        if payload.draft_type == "CARRIER_OUTREACH" and load:
+            subject = subject or f"Carrier offer request: {load.origin or 'Origin'} to {load.destination or 'Destination'}"
+            body = (
+                f"Please provide availability and your rate for load {load.id}.\n"
+                f"Lane: {load.origin or 'Not specified'} to {load.destination or 'Not specified'}\n"
+                f"Pickup: {load.pickup_date or 'Not specified'}; delivery: {load.delivery_date or 'Not specified'}\n"
+                f"Equipment: {load.equipment_type or 'Not specified'}; commodity: {load.commodity or 'Not specified'}; "
+                f"weight: {load.weight_lbs or 'Not specified'} lbs."
+            )
+        elif rfq:
+            lane = f"{rfq.origin_city or rfq.origin_raw or 'Not specified'} to {rfq.destination_city or rfq.destination_raw or 'Not specified'}"
+            if payload.draft_type == "ESCALATION":
+                missing = ", ".join(rfq.missing_fields or []) or "Broker review requested"
+                subject = subject or f"Broker review needed for RFQ {rfq.id}"
+                body = f"Please review RFQ {rfq.id} for {lane}. Current review flags: {missing}."
+            elif payload.draft_type == "FOLLOW_UP":
+                subject = subject or f"Following up on your freight quote {rfq.id}"
+                body = f"Hello {rfq.customer_name or 'there'},\n\nFollowing up on the quote for {lane}. Please let us know if you would like to proceed or need any changes."
+            else:
+                subject = subject or f"Shipment status update: {rfq.id}"
+                body = f"Hello {rfq.customer_name or 'there'},\n\nYour shipment request for {lane} is currently {rfq.status}. We will share another update when its status changes."
+        elif load:
+            subject = subject or f"Shipment status update: load {load.id}"
+            body = f"Load {load.id} from {load.origin or 'Not specified'} to {load.destination or 'Not specified'} is currently {load.status}."
+        else:
+            raise HTTPException(422, "Generated drafts require a linked RFQ or load; provide a body for standalone drafts")
     draft = CommunicationDraft(
         rfq_id=payload.rfq_id,
         load_id=payload.load_id,
         draft_type=payload.draft_type,
         recipient_email=payload.recipient_email,
-        subject=payload.subject,
-        body=payload.body,
+        subject=subject or f"{payload.draft_type.replace('_', ' ').title()} update",
+        body=body,
         exception_reason=payload.exception_reason,
         assigned_owner=payload.assigned_owner,
         status="DRAFT",
@@ -198,7 +314,52 @@ def create_communication_draft(payload: DraftCreate, db: Session = Depends(get_d
     return draft
 
 
-@router.post("/communications/{draft_id}/approve-send")
+@router.post("/rfq/{rfq_id}/missing-info-draft", status_code=201)
+def draft_missing_info_request(rfq_id: str, db: Session = Depends(get_db)):
+    """FR-008: Prepare a customer clarification email from the RFQ's missing fields."""
+    rfq = db.query(RFQRecord).filter_by(id=rfq_id).first()
+    if not rfq:
+        raise HTTPException(404, "RFQ not found")
+    if not rfq.customer_email:
+        raise HTTPException(422, "RFQ has no customer email; add a valid contact before requesting missing details")
+    missing = list(rfq.missing_fields or [])
+    if not missing:
+        if not rfq.origin_city and not rfq.origin_zip:
+            missing.append("origin")
+        if not rfq.destination_city and not rfq.destination_zip:
+            missing.append("destination")
+        if not rfq.pickup_date:
+            missing.append("pickup date")
+        if not rfq.equipment_type:
+            missing.append("equipment type")
+        if not rfq.weight_lbs and not rfq.weight:
+            missing.append("shipment weight")
+        if not rfq.commodity and not rfq.item_transport:
+            missing.append("commodity")
+    if not missing:
+        raise HTTPException(409, "RFQ has no missing shipment details to request")
+    labels = [item.replace("_", " ").strip().capitalize() for item in missing]
+    body = (
+        f"Hello {rfq.customer_name or 'there'},\n\n"
+        "We are preparing your freight quote and need a few details to price it accurately:\n"
+        + "\n".join(f"- {label}" for label in labels)
+        + "\n\nPlease reply with the available information. We will hold the quote for review until then."
+    )
+    draft = CommunicationDraft(
+        rfq_id=rfq.id,
+        draft_type="CUSTOMER_STATUS",
+        recipient_email=rfq.customer_email,
+        subject=f"Details needed for freight request {rfq.id}",
+        body=body,
+        status="DRAFT",
+    )
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+    return draft
+
+
+@router.post("/communications/{draft_id}/approve-send", dependencies=[Depends(protect)])
 def approve_and_send_draft(draft_id: str, db: Session = Depends(get_db)):
     """FR-031, FR-032, FR-049: Human approval required before sending communication draft."""
     draft = db.query(CommunicationDraft).filter_by(id=draft_id).first()
@@ -233,7 +394,7 @@ def approve_and_send_draft(draft_id: str, db: Session = Depends(get_db)):
     return draft
 
 
-@router.post("/agency/setup", status_code=201)
+@router.post("/agency/setup", status_code=201, dependencies=[Depends(protect)])
 def setup_agency(payload: AgencySetupRequest, db: Session = Depends(get_db)):
     """FR-035: Agency onboarding (company settings + initial admin user)."""
     agency = db.query(AgencySettings).first()
@@ -261,7 +422,7 @@ def setup_agency(payload: AgencySetupRequest, db: Session = Depends(get_db)):
     return agency
 
 
-@router.post("/agency/users", status_code=201, dependencies=[Depends(_require_admin)])
+@router.post("/agency/users", status_code=201, dependencies=[Depends(protect), Depends(_require_admin)])
 def create_agency_user(payload: AgencyUserCreate, db: Session = Depends(get_db)):
     """FR-036: Add team member with ADMIN, BROKER, or VIEWER role."""
     email_norm = payload.email.strip().casefold()
@@ -274,12 +435,12 @@ def create_agency_user(payload: AgencyUserCreate, db: Session = Depends(get_db))
     return user
 
 
-@router.get("/agency/users")
+@router.get("/agency/users", dependencies=[Depends(protect)])
 def list_agency_users(db: Session = Depends(get_db)):
     return db.query(AgencyUser).order_by(AgencyUser.created_at.asc()).all()
 
 
-@router.patch("/agency/retention", dependencies=[Depends(_require_admin)])
+@router.patch("/agency/retention", dependencies=[Depends(protect), Depends(_require_admin)])
 def update_retention_settings(payload: RetentionUpdate, db: Session = Depends(get_db)):
     """FR-041: Configure data retention period."""
     agency = db.query(AgencySettings).first()

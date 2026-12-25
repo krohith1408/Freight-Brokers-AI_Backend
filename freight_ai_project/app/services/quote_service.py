@@ -232,7 +232,7 @@ class QuoteService:
         climb_penalty = 0.01 * (climb_per_100mi / 1000.0)
 
         # Heavy cargo penalty: loads > 40,000 lbs burn ~5% more diesel
-        weight = rfq_data.get("weight_lbs") or rfq_data.get("weight") or 30000.0
+        weight = rfq_data.get("weight_lbs") or rfq_data.get("weight") or 0.0
         weight_penalty = 0.04 if weight > 40000.0 else 0.0
 
         effective_mpg = (float(master_cost.get("effective_mpg") or base_mpg) if master_cost
@@ -241,7 +241,7 @@ class QuoteService:
             base_mpg = float(master_cost.get("base_mpg") or base_mpg)
         diesel_price = float(master_cost.get("diesel_price_per_gal") or cls.get_latest_diesel_price()) if master_cost else cls.get_latest_diesel_price()
 
-        fuel_gallons = round(miles / effective_mpg, 1)
+        fuel_gallons = round(miles / effective_mpg, 2)
         fuel_cost = round(fuel_gallons * diesel_price, 2)
 
         # 4. Operating Expenses (ATRI Benchmarks)
@@ -378,7 +378,7 @@ class QuoteService:
                 "pricing_factors": [
                     "live OSRM road distance",
                     "equipment type",
-                    "weight-based fuel adjustment" if weight > 40000 else "standard weight assumption",
+                    "weight-based fuel adjustment" if weight > 40000 else "no heavy-load fuel adjustment",
                     "detected special handling requirements",
                 ],
                 "commodity_rate_rule": "No commodity-specific surcharge is applied unless represented by a detected special requirement or master lane rate.",

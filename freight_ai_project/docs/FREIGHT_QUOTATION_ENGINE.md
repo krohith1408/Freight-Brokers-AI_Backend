@@ -33,7 +33,7 @@ X-API-Key: <API_SECRET_KEY>
 ```text
 Shared Inbox RFQ
   -> background sync extracts and calculates
-  -> if complete and eligible: auto-approve and reply by email with PDF
+  -> save a pending quote for broker review and approval
   -> otherwise: show blockers for broker review
 
 Manual upload / broker-reviewed RFQ
@@ -44,9 +44,9 @@ Manual upload / broker-reviewed RFQ
   -> send customer email reply + PDF
 ```
 
-For RFQs received by the configured mailbox, the background sync worker creates the calculation automatically. `POST /api/quotations/calculate/{rfq_id}` also resumes the automatic workflow for an inbox RFQ when needed, while manual uploads remain pending review. `GET /api/quotations/rfq/{rfq_id}` lists calculation versions for the frontend. Complete Inbox RFQs may be auto-approved and sent; incomplete or Spam/Junk RFQs remain for broker review. See [Frontend API Integration](FRONTEND_API_INTEGRATION.md) for the full automatic lifecycle and response statuses.
+For RFQs received by the configured mailbox, the background sync worker creates a pending calculation automatically. `POST /api/quotations/calculate/{rfq_id}` recalculates an inbox RFQ when needed, while manual uploads also remain pending review. `GET /api/quotations/rfq/{rfq_id}` lists calculation versions for the frontend. A broker must approve each quote before the explicit send endpoint can deliver it. See [Frontend API Integration](FRONTEND_API_INTEGRATION.md) for the review and send lifecycle.
 
-An `rfq_id` is the ID of an existing RFQ record, usually obtained from `GET /api/v1/rfq` or the email synchronization result. For a Shared Inbox RFQ, the background sync calculates it and automatically sends when all data, pricing, mailbox-folder, and configuration checks pass. `POST /api/quotations/calculate/{rfq_id}` resumes that automatic workflow for an eligible Shared Inbox RFQ; it can send email. Manual-upload RFQs remain in broker review, where the explicit `/send` endpoint is used after approval.
+An `rfq_id` is the ID of an existing RFQ record, usually obtained from `GET /api/v1/rfq` or the email synchronization result. For a Shared Inbox RFQ, background sync creates a pending calculation for broker review. `POST /api/quotations/calculate/{rfq_id}` recalculates that inbox RFQ when needed. Manual-upload RFQs follow the same approval gate. The explicit `/send` endpoint can deliver a quote only after approval.
 
 ### Endpoint summary
 

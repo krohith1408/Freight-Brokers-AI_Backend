@@ -1,13 +1,15 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 
 from app.database import get_db
 from app.config import settings
 from app.models.quotation import QuotationAuditLog, QuotationCalculation
 from app.models.rfq import RFQRecord
+from app.models.operations import CustomerPricingRule
 from app.schemas.quotation import (
     QuotationCalculationListResponse,
     QuotationCalculationResponse,
@@ -87,7 +89,21 @@ def _audit(db, quotation, action, details=None):
 def _new_calculation(db, rfq, parent_id=None):
     input_snapshot = _input_snapshot(rfq)
     result = FreightQuotationEngine.calculate({"id": rfq.id, **input_snapshot})
-    pricing = result.get("pricing") or {}
+    pricing = result.setdefault("pricing", {})
+    customer_rule = None
+    if rfq.customer_email:
+        customer_rule = (
+            db.query(CustomerPricingRule)
+            .filter(func.lower(func.trim(CustomerPricingRule.customer_email)) == rfq.customer_email.strip().casefold())
+            .first()
+        )
+    expiry_hours = customer_rule.quote_expiry_hours if customer_rule else settings.DEFAULT_QUOTE_EXPIRY_HOURS
+    pricing["valid_until"] = (datetime.now(timezone.utc) + timedelta(hours=expiry_hours)).strftime("%Y-%m-%d %H:%M UTC")
+    pricing["min_margin_percent"] = customer_rule.min_margin_percent if customer_rule else settings.MIN_MARGIN_PERCENT
+    if customer_rule and customer_rule.assumptions_text:
+        pricing["assumptions_text"] = customer_rule.assumptions_text
+    if customer_rule and customer_rule.email_template:
+        pricing["custom_email_template"] = customer_rule.email_template
     recommended = pricing.get("recommended_quote")
     carrier_cost = (result.get("cost_breakdown") or {}).get("carrier_cost_total")
     calculation = QuotationCalculation(
@@ -166,13 +182,6 @@ def calculate_quotation(rfq_id: str, db: Session = Depends(get_db)):
                             else "rfq_snapshot_changed"
                         ),
                     })
-            if latest.status == "APPROVED" and latest.automatic_send and latest.sent_at is None:
-                try:
-                    deliver_approved_quotation(db, latest, rfq)
-                except MailSendError:
-                    pass
-                db.refresh(latest)
-                return latest
             if latest.status != "SUPERSEDED":
                 return latest
 
@@ -287,6 +296,8 @@ def review_quotation(quotation_id: str, payload: QuotationReviewRequest, db: Ses
         original = pricing.get("recommended_quote")
         pricing["quote_amount"] = float(quote_amount)
         pricing["manual_override"] = original is None or Decimal(str(original)).quantize(Decimal("0.01")) != quote_amount
+    if "carrier_cost_amount" in supplied and supplied["carrier_cost_amount"] is not None:
+        quotation.carrier_cost_amount = Decimal(supplied["carrier_cost_amount"]).quantize(Decimal("0.01"))
     if "broker_notes" in supplied:
         quotation.broker_notes = supplied["broker_notes"]
     quotation.result = result
@@ -307,6 +318,16 @@ def approve_quotation(quotation_id: str, db: Session = Depends(get_db)):
     if approved_amount is None:
         raise HTTPException(status_code=422, detail="No calculated price is available. Review the RFQ and enter a broker-approved quote amount first.")
     approved_amount = Decimal(str(approved_amount)).quantize(Decimal("0.01"))
+    carrier_cost = quotation.carrier_cost_amount
+    if carrier_cost is None or carrier_cost <= 0:
+        raise HTTPException(status_code=422, detail="A positive carrier cost is required before approving a quote")
+    threshold = Decimal(str(pricing.get("min_margin_percent") or settings.MIN_MARGIN_PERCENT))
+    actual_margin = (approved_amount - carrier_cost) / approved_amount * Decimal("100") if approved_amount > 0 else Decimal("-100")
+    if actual_margin < threshold:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Quote margin {actual_margin:.2f}% is below the required {threshold:.2f}% floor",
+        )
     quotation.approved_amount = approved_amount
     quotation.status = "APPROVED"
     quotation.approved_at = datetime.now(timezone.utc)
