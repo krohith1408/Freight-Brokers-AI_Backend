@@ -229,7 +229,10 @@ def get_truck_active_stops(db: Session, truck_id: str) -> list[RouteStopNode]:
 def get_truck_onboard_materials(db: Session, truck_id: str) -> list[str]:
     active_bookings = (
         db.query(Booking.material_type)
-        .filter(Booking.truck_id == truck_id, Booking.status.in_(["ASSIGNED", "PICKED_UP"]))
+        # A cancellation after pickup does not physically unload the cargo.
+        # cancel_booking keeps truck_id set in that case, so it remains part of
+        # compatibility checks until its route drop is completed.
+        .filter(Booking.truck_id == truck_id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"]))
         .all()
     )
     return [row[0] for row in active_bookings if row[0]]
