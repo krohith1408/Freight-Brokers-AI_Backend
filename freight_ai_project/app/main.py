@@ -46,7 +46,7 @@ async def _shared_offer_expiry_loop():
                 logger.info("Shared-truck expiry task processed %s", summary)
         except Exception:
             logger.exception("Scheduled shared-truck offer expiry failed")
-        await asyncio.sleep(30)
+        await asyncio.sleep(max(1, settings.SHARED_TRUCK_OFFER_EXPIRY_INTERVAL_SECONDS))
 
 
 async def _retention_loop():
@@ -61,6 +61,9 @@ async def _retention_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.services.shared_truck.notifications import validate_sms_configuration
+
+    validate_sms_configuration()
     # Initialize DB tables on application startup
     try:
         init_db()

@@ -7,17 +7,41 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+_PROD_ENVS = {"production", "prod"}
+
+
+def _is_production() -> bool:
+    return (settings.ENVIRONMENT or "").strip().casefold() in _PROD_ENVS
+
+
+def validate_sms_configuration() -> None:
+    """Fail startup in production when SMS credentials are missing or fake sender is enabled."""
+    if not _is_production():
+        return
+    if settings.SHARED_TRUCK_SMS_FAKE_LOCAL:
+        raise RuntimeError("SHARED_TRUCK_SMS_FAKE_LOCAL is not allowed in production")
+    account = settings.SHARED_TRUCK_SMS_ACCOUNT_SID
+    token = settings.SHARED_TRUCK_SMS_AUTH_TOKEN
+    sender = settings.SHARED_TRUCK_SMS_FROM
+    if not all((account, token, sender)):
+        raise RuntimeError(
+            "Production startup requires SHARED_TRUCK_SMS_ACCOUNT_SID, "
+            "SHARED_TRUCK_SMS_AUTH_TOKEN, and SHARED_TRUCK_SMS_FROM"
+        )
+
 
 def send_stop_otp(phone: str, event: str, otp: str) -> bool:
-    """Send a stop code to one customer's phone through the configured Twilio account.
+    """Send a stop code to one customer's phone through Twilio, or a safe fake sender locally.
 
-    Code contents are never logged. If SMS is not configured, return False so
-    local development remains usable while deployments can provide credentials.
+    Code contents are never logged.
     """
     account = settings.SHARED_TRUCK_SMS_ACCOUNT_SID
     token = settings.SHARED_TRUCK_SMS_AUTH_TOKEN
     sender = settings.SHARED_TRUCK_SMS_FROM
     if not all((account, token, sender)):
+        if settings.SHARED_TRUCK_SMS_FAKE_LOCAL and not _is_production():
+            logger.info("Fake local SMS sent for shared-truck %s event", event)
+            return True
         logger.warning("Shared truck SMS delivery is not configured")
         return False
     try:

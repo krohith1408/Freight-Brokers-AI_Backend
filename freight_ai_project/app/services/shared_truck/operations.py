@@ -408,6 +408,18 @@ def complete_stop(
 
     if stop.type == "PICKUP" and booking is not None:
         actual_measurements = actual_measurements or {}
+        # Compute candidate values in local variables BEFORE mutating booking/truck.
+        cand_pieces = booking.pieces
+        cand_len = booking.piece_length_in
+        cand_wid = booking.piece_width_in
+        cand_hgt = booking.piece_height_in
+        cand_gallons = booking.gallons
+        cand_bulk_cuft = booking.bulk_cuft
+        cand_product = booking.product
+        cand_weight_lb = booking.weight_lb
+        cand_weight_kg = float(booking.weight_kg)
+        cand_volume_m3 = float(booking.volume_m3)
+
         for key in (
             "weight_lb", "pieces", "piece_length_in", "piece_width_in", "piece_height_in",
             "gallons", "bulk_cuft", "product",
@@ -416,66 +428,122 @@ def complete_stop(
             if value is not None:
                 if isinstance(value, (int, float)) and value <= 0:
                     raise ProofVerificationError(f"{key} must be above zero")
-                setattr(booking, key, value)
+                if key == "weight_lb":
+                    cand_weight_lb = float(value)
+                elif key == "pieces":
+                    cand_pieces = int(value)
+                elif key == "piece_length_in":
+                    cand_len = float(value)
+                elif key == "piece_width_in":
+                    cand_wid = float(value)
+                elif key == "piece_height_in":
+                    cand_hgt = float(value)
+                elif key == "gallons":
+                    cand_gallons = float(value)
+                elif key == "bulk_cuft":
+                    cand_bulk_cuft = float(value)
+                elif key == "product":
+                    cand_product = value
+
         if "weight_lb" in actual_measurements and actual_measurements["weight_lb"] is not None:
-            effective_weight = lb_to_kg(booking.weight_lb)
-            booking.weight_kg = effective_weight
-            booking.actual_weight_kg = effective_weight
+            effective_weight = lb_to_kg(cand_weight_lb)
+            cand_weight_kg = effective_weight
         elif actual_weight_kg is not None:
             effective_weight = float(actual_weight_kg)
-            booking.weight_kg = effective_weight
-            booking.weight_lb = kg_to_lb(effective_weight)
-            booking.actual_weight_kg = effective_weight
-        elif booking.weight_lb is not None:
-            effective_weight = lb_to_kg(booking.weight_lb)
-            booking.weight_kg = effective_weight
+            cand_weight_kg = effective_weight
+            cand_weight_lb = kg_to_lb(effective_weight)
+        elif cand_weight_lb is not None:
+            effective_weight = lb_to_kg(cand_weight_lb)
+            cand_weight_kg = effective_weight
         else:
-            effective_weight = float(booking.weight_kg)
-            booking.weight_lb = kg_to_lb(effective_weight)
-        if booking.cargo_kind in {"BOX", "DECK"} and all((booking.pieces, booking.piece_length_in, booking.piece_width_in, booking.piece_height_in)):
-            booking.volume_m3 = cuin_to_m3(booking.pieces * booking.piece_length_in * booking.piece_width_in * booking.piece_height_in)
-        elif booking.gallons:
-            booking.volume_m3 = gallons_to_m3(booking.gallons)
-        elif booking.bulk_cuft:
-            booking.volume_m3 = cuft_to_m3(booking.bulk_cuft)
-        need_later_stops = bool(actual_measurements) or (actual_weight_kg is not None and actual_weight_kg != booking.weight_kg)
-        later_stops = []
-        if need_later_stops:
-            later_stops = [
-                RouteStopNode(
-                    stop_id=s.id, booking_id=s.booking_id, type=s.type,
-                    lat=s.lat, lng=s.lng, weight_kg=s.weight_kg, volume_m3=s.volume_m3,
-                    ready_at=s.ready_at, deliver_by=s.deliver_by, service_time_min=s.service_time_min,
-                )
-                for s in db.query(Stop).filter(Stop.trip_id == trip.id, Stop.seq > stop.seq, Stop.status != "DONE").order_by(Stop.seq.asc()).all()
-            ]
-        if actual_weight_kg is not None and actual_weight_kg != booking.weight_kg:
-            # PDF Section 8: If actual weight differs, recheck later stops before loading
-            orig_load = truck.load_kg
-            truck.load_kg = orig_load + effective_weight
-            ok = check_route(truck, later_stops, now, cfg.avg_speed_kmh)
-            truck.load_kg = orig_load
-            if not ok:
-                raise ProofVerificationError("Actual weight exceeds capacity on later stops; cannot load")
-            booking.actual_weight_kg = effective_weight
-            booking.weight_kg = effective_weight
-            for s in db.query(Stop).filter(Stop.booking_id == booking.id).all():
-                s.weight_kg = effective_weight
+            effective_weight = cand_weight_kg
+            cand_weight_lb = kg_to_lb(effective_weight)
+
+        if booking.cargo_kind in {"BOX", "DECK"} and all((cand_pieces, cand_len, cand_wid, cand_hgt)):
+            cand_volume_m3 = cuin_to_m3(cand_pieces * cand_len * cand_wid * cand_hgt)
+        elif cand_gallons:
+            cand_volume_m3 = gallons_to_m3(cand_gallons)
+        elif cand_bulk_cuft:
+            cand_volume_m3 = cuft_to_m3(cand_bulk_cuft)
+
+        # Always check capacity across every later stop using candidate values BEFORE saving.
+        later_stops = [
+            RouteStopNode(
+                stop_id=s.id, booking_id=s.booking_id, type=s.type,
+                lat=s.lat, lng=s.lng,
+                weight_kg=effective_weight if s.booking_id == booking.id else s.weight_kg,
+                volume_m3=cand_volume_m3 if s.booking_id == booking.id else s.volume_m3,
+                ready_at=s.ready_at, deliver_by=s.deliver_by, service_time_min=s.service_time_min,
+            )
+            for s in db.query(Stop).filter(Stop.trip_id == trip.id, Stop.seq > stop.seq, Stop.status != "DONE").order_by(Stop.seq.asc()).all()
+        ]
+        orig_load_kg, orig_load_m3 = truck.load_kg, truck.load_m3
+        truck.load_kg = float(orig_load_kg or 0.0) + effective_weight
+        truck.load_m3 = float(orig_load_m3 or 0.0) + cand_volume_m3
+        try:
+            ok_route = check_route(truck, later_stops, now, cfg.avg_speed_kmh)
+        finally:
+            truck.load_kg, truck.load_m3 = orig_load_kg, orig_load_m3
+        if not ok_route:
+            raise ProofVerificationError("Actual weight or volume exceeds capacity on later stops; cannot load")
 
         if truck.truck_type_code:
+            # Temporarily test candidate attributes via US capacity check, restoring on failure.
+            saved_attrs = {
+                "weight_kg": booking.weight_kg,
+                "weight_lb": booking.weight_lb,
+                "volume_m3": booking.volume_m3,
+                "pieces": booking.pieces,
+                "piece_length_in": booking.piece_length_in,
+                "piece_width_in": booking.piece_width_in,
+                "piece_height_in": booking.piece_height_in,
+                "gallons": booking.gallons,
+                "bulk_cuft": booking.bulk_cuft,
+                "product": booking.product,
+            }
+            booking.weight_kg = cand_weight_kg
+            booking.weight_lb = cand_weight_lb
+            booking.volume_m3 = cand_volume_m3
+            booking.pieces = cand_pieces
+            booking.piece_length_in = cand_len
+            booking.piece_width_in = cand_wid
+            booking.piece_height_in = cand_hgt
+            booking.gallons = cand_gallons
+            booking.bulk_cuft = cand_bulk_cuft
+            booking.product = cand_product
             pickup_node = RouteStopNode(
                 stop_id=stop.id, booking_id=booking.id, type="PICKUP", lat=stop.lat, lng=stop.lng,
-                weight_kg=effective_weight, volume_m3=booking.volume_m3,
+                weight_kg=effective_weight, volume_m3=cand_volume_m3,
             )
-            if not us_capacity_check(db, truck, [pickup_node, *later_stops])[0]:
+            ok_us = us_capacity_check(db, truck, [pickup_node, *later_stops])[0]
+            if not ok_us:
+                for attr, val in saved_attrs.items():
+                    setattr(booking, attr, val)
                 raise ProofVerificationError("Actual cargo measurements exceed truck space or require review")
+        else:
+            booking.weight_kg = cand_weight_kg
+            booking.weight_lb = cand_weight_lb
+            booking.volume_m3 = cand_volume_m3
+            booking.pieces = cand_pieces
+            booking.piece_length_in = cand_len
+            booking.piece_width_in = cand_wid
+            booking.piece_height_in = cand_hgt
+            booking.gallons = cand_gallons
+            booking.bulk_cuft = cand_bulk_cuft
+            booking.product = cand_product
+
+        if actual_weight_kg is not None or ("weight_lb" in actual_measurements and actual_measurements["weight_lb"] is not None):
+            booking.actual_weight_kg = effective_weight
+            for s in db.query(Stop).filter(Stop.booking_id == booking.id).all():
+                s.weight_kg = effective_weight
+                s.volume_m3 = cand_volume_m3
 
         if booking.cargo_kind in {"TANK", "BULK"} and booking.product:
             truck.last_product = booking.product
             truck.cleaning_recorded = False
 
         truck.load_kg += effective_weight
-        truck.load_m3 += float(booking.volume_m3)
+        truck.load_m3 += cand_volume_m3
         booking.status = "PICKED_UP"
 
     elif stop.type == "DROP" and booking is not None:
@@ -610,12 +678,16 @@ def transfer_booking_load(
     from_truck_id: str,
     booking_id: str,
     to_truck_id: str,
+    handover_photo_url: str | None = None,
+    handover_code: str | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Transfer a physically loaded booking (e.g., after breakdown) onto a rescue truck."""
+    """Transfer a physically loaded booking from a BREAKDOWN truck onto a rescue truck."""
     now = now or datetime.utcnow()
     if from_truck_id == to_truck_id:
         raise ValueError("Source and destination trucks must be different")
+    if not (handover_photo_url and handover_photo_url.strip()) and not (handover_code and handover_code.strip()):
+        raise ProofVerificationError("Handover photo or handover code is required for load transfer")
 
     cfg = get_settings(db)
     # Lock trucks in deterministic id order to avoid deadlocks under concurrency.
@@ -628,6 +700,8 @@ def transfer_booking_load(
     to_truck = locked.get(to_truck_id)
     if not from_truck or not to_truck:
         raise ValueError("Truck not found")
+    if from_truck.status != "BREAKDOWN":
+        raise ProofVerificationError("Load transfer is allowed only from a BREAKDOWN truck")
 
     booking = db.query(Booking).filter_by(id=booking_id).with_for_update().first()
     if not booking or booking.truck_id != from_truck.id:
@@ -644,16 +718,40 @@ def transfer_booking_load(
     if not is_truck_dispatch_ready(db, to_truck) or to_truck.status not in {"IDLE", "ON_TRIP"}:
         raise ProofVerificationError("Destination truck is not available for transfer")
 
-    if (float(to_truck.load_kg or 0.0) + float(booking.weight_kg)) > float(to_truck.max_weight_kg):
-        raise ProofVerificationError("Destination truck does not have enough weight capacity")
-    if (float(to_truck.load_m3 or 0.0) + float(booking.volume_m3)) > float(to_truck.max_volume_m3):
-        raise ProofVerificationError("Destination truck does not have enough volume capacity")
-
     driver = db.query(Driver).filter_by(truck_id=to_truck.id).first()
     active_on_target = get_truck_onboard_bookings(db, to_truck.id)
     target_materials = [b.material_type for b in active_on_target if b.material_type]
     if not compatible(to_truck, booking, target_materials, driver, now, cfg, active_on_target):
         raise ProofVerificationError("Destination truck is not compatible with this cargo")
+
+    # Full route check on the rescue truck: onboard + assigned stops, US truck kind/dimensions, weight, volume, and deadlines.
+    existing_stops = get_truck_active_stops(db, to_truck.id)
+    transfer_drop_node = RouteStopNode(
+        stop_id=None,
+        booking_id=booking.id,
+        type="DROP",
+        lat=drop_stop.lat,
+        lng=drop_stop.lng,
+        weight_kg=booking.weight_kg,
+        volume_m3=booking.volume_m3,
+        deliver_by=drop_stop.deliver_by or booking.deliver_by,
+        service_time_min=drop_stop.service_time_min,
+    )
+    orig_load_kg, orig_load_m3 = to_truck.load_kg, to_truck.load_m3
+    to_truck.load_kg = float(orig_load_kg or 0.0) + float(booking.weight_kg)
+    to_truck.load_m3 = float(orig_load_m3 or 0.0) + float(booking.volume_m3)
+    feasible_route = None
+    try:
+        for idx in range(len(existing_stops) + 1):
+            candidate = existing_stops[:idx] + [transfer_drop_node] + existing_stops[idx:]
+            if check_route(to_truck, candidate, now, cfg.avg_speed_kmh):
+                if us_capacity_check(db, to_truck, candidate)[0]:
+                    feasible_route = candidate
+                    break
+    finally:
+        to_truck.load_kg, to_truck.load_m3 = orig_load_kg, orig_load_m3
+    if feasible_route is None:
+        raise ProofVerificationError("Destination truck cannot fit this cargo or meet its delivery deadline")
 
     old_trip = db.query(Trip).filter_by(id=drop_stop.trip_id).first()
     new_trip = db.query(Trip).filter(Trip.truck_id == to_truck.id, Trip.status == "ACTIVE").first()
@@ -662,12 +760,12 @@ def transfer_booking_load(
         db.add(new_trip)
         db.flush()
 
-    next_seq = (
-        db.query(Stop).filter(Stop.trip_id == new_trip.id).count() + 1
-    )
+    next_seq = db.query(Stop).filter(Stop.trip_id == new_trip.id).count() + 1
     drop_stop.trip_id = new_trip.id
     drop_stop.seq = next_seq
     drop_stop.status = "PENDING"
+    if handover_photo_url:
+        drop_stop.proof_photo = handover_photo_url
 
     from_truck.load_kg = max(0.0, float(from_truck.load_kg or 0.0) - float(booking.weight_kg))
     from_truck.load_m3 = max(0.0, float(from_truck.load_m3 or 0.0) - float(booking.volume_m3))
@@ -690,10 +788,6 @@ def transfer_booking_load(
         if remaining == 0:
             old_trip.status = "COMPLETED"
             old_trip.ended_at = now
-            if from_truck.status != "BREAKDOWN":
-                from_truck.status = "IDLE"
-    if from_truck.status != "BREAKDOWN" and not get_truck_onboard_bookings(db, from_truck.id):
-        from_truck.status = "IDLE"
     from_truck.version += 1
     db.commit()
 

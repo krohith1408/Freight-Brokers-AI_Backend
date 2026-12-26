@@ -351,6 +351,8 @@ class OtpResendRequest(BaseModel):
 class LoadTransferRequest(BaseModel):
     booking_id: str
     to_truck_id: str
+    handover_photo_url: Optional[str] = None
+    handover_code: Optional[str] = None
 
 
 OTP_RESEND_COOLDOWN_SECONDS = 60
@@ -742,7 +744,14 @@ def transfer_truck_load_route(
     _check_truck_owner(db, truck_id, identity)
     _check_truck_owner(db, payload.to_truck_id, identity)
     try:
-        return transfer_booking_load(db, truck_id, payload.booking_id, payload.to_truck_id)
+        return transfer_booking_load(
+            db,
+            truck_id,
+            payload.booking_id,
+            payload.to_truck_id,
+            handover_photo_url=payload.handover_photo_url,
+            handover_code=payload.handover_code,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except ProofVerificationError as exc:

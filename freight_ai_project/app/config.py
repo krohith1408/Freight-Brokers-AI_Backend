@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     EMAIL_AUTO_SYNC_ENABLED: bool = True
     EMAIL_CELERY_ENABLED: bool = True
     EMAIL_SYNC_INTERVAL_SECONDS: int = 10
+    ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development")
+    SHARED_TRUCK_OFFER_EXPIRY_INTERVAL_SECONDS: int = 5
+    SHARED_TRUCK_SMS_FAKE_LOCAL: bool = False
     SHARED_TRUCK_SMS_ACCOUNT_SID: str = ""
     SHARED_TRUCK_SMS_AUTH_TOKEN: str = ""
     SHARED_TRUCK_SMS_FROM: str = ""

@@ -10,6 +10,7 @@ from reportlab.pdfgen import canvas
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.config import settings
 from app.main import app
 from app.database import Base, get_db
 from app.models.rfq import RFQRecord, RFQDocument
@@ -32,16 +33,22 @@ def override_get_db():
     finally:
         db.close()
 
-app.dependency_overrides[get_db] = override_get_db
-client = TestClient(app)
+client = TestClient(app, headers={"X-API-Key": "rfq-api-test-key"})
 
 @pytest.fixture(autouse=True)
-def setup_database():
-    """Ensure tables are fresh before test runs."""
+def setup_database(monkeypatch):
+    """Ensure tables and auth are isolated for each test."""
+    monkeypatch.setattr(settings, "API_SECRET_KEY", "rfq-api-test-key")
+    prev = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
     Base.metadata.drop_all(bind=test_engine)
     Base.metadata.create_all(bind=test_engine)
     yield
     Base.metadata.drop_all(bind=test_engine)
+    if prev is not None:
+        app.dependency_overrides[get_db] = prev
+    else:
+        app.dependency_overrides.pop(get_db, None)
 
 def test_health_check():
     response = client.get("/health")
@@ -88,11 +95,8 @@ def test_dashboard_aggregates_date_filtered_persisted_metrics_and_legacy_fields(
 
     from app.routers.rfq import rfq_dashboard
     from app.schemas.rfq import RFQDashboardResponse
-    from email_extractor.api.routes import protect
-    assert protect("dashboard-test-key") is None
-    with pytest.raises(HTTPException) as auth_error:
-        protect(None)
-    assert auth_error.value.status_code == 401
+    assert client.get("/api/v1/rfq/dashboard", headers={"X-API-Key": "dashboard-test-key"}).status_code == 200
+    assert TestClient(app).get("/api/v1/rfq/dashboard").status_code == 401
     db = TestingSessionLocal()
     data = RFQDashboardResponse.model_validate(rfq_dashboard(
         period="day", date_from=date(2026, 11, 20), date_to=date(2026, 11, 21),
@@ -358,7 +362,7 @@ def test_unsupported_file_extension():
     """Test rejection of unsupported file types."""
     files = {"file": ("malicious.exe", io.BytesIO(b"executable data"), "application/octet-stream")}
     res = client.post("/api/v1/rfq/upload", files=files)
-    assert res.status_code == 400
+    assert res.status_code == 415
     assert "not supported" in res.json()["detail"]
 
 def test_non_rfq_classification():

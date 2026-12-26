@@ -7,6 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.quotation import QuotationCalculation
@@ -29,7 +30,8 @@ def _override_db():
 
 
 @pytest.fixture(autouse=True)
-def _use_isolated_test_db():
+def _use_isolated_test_db(monkeypatch):
+    monkeypatch.setattr(settings, "API_SECRET_KEY", "e2e-test-key")
     prev = app.dependency_overrides.get(get_db)
     app.dependency_overrides[get_db] = _override_db
     yield
@@ -39,7 +41,7 @@ def _use_isolated_test_db():
         app.dependency_overrides.pop(get_db, None)
 
 
-client = TestClient(app)
+client = TestClient(app, headers={"X-API-Key": "e2e-test-key"})
 
 
 def test_fr010_multipage_pdf_source_page_mapping():
