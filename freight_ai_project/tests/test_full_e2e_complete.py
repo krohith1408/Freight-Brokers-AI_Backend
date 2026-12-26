@@ -79,6 +79,9 @@ def test_fr042_retry_failed_deliveries_and_fr065_analytics(monkeypatch):
         delivery_error="SMTP temporary timeout",
     )
     db.add(quote)
+    quote.approval_hash = quotation_automation.quote_approval_hash(
+        rfq, quote.approved_amount, quote.carrier_cost_amount,
+    )
     db.commit()
     db.close()
 

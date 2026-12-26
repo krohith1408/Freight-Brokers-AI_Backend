@@ -4,6 +4,7 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
 
 from app.config import settings
 from app.database import init_db
@@ -125,7 +126,13 @@ class AuthenticationMiddleware:
         identity = authenticate_headers(request.headers)
         if identity is None:
             response = JSONResponse(
-                {"detail": "A valid API key or user bearer token is required"}, status_code=401
+                {
+                    "detail": (
+                        "A valid API key or user bearer token is required. "
+                        "In Swagger, select Authorize and enter the API_SECRET_KEY as X-API-Key."
+                    )
+                },
+                status_code=401,
             )
             await response(scope, receive, send)
             return
@@ -162,6 +169,36 @@ def health_check():
         "service": settings.PROJECT_NAME,
         "version": "1.0.0"
     }
+
+
+def _custom_openapi():
+    """Expose the API key middleware through Swagger's Authorize control."""
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
+    schema.setdefault("components", {}).setdefault("securitySchemes", {})["ApiKeyAuth"] = {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+        "description": "Use the API_SECRET_KEY configured by the service operator.",
+    }
+    public_paths = _PUBLIC_ROUTES | {"/docs", "/redoc", "/openapi.json"}
+    for path, operations in schema.get("paths", {}).items():
+        if path in public_paths:
+            continue
+        for operation in operations.values():
+            if isinstance(operation, dict) and "responses" in operation:
+                operation["security"] = [{"ApiKeyAuth": []}]
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = _custom_openapi
 
 if __name__ == "__main__":
     import uvicorn

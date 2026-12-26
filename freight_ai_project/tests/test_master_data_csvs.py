@@ -102,8 +102,6 @@ def test_gmail_material_to_vehicle_quote_and_confirmation_flow(monkeypatch):
     from app.services.freight_engine.vehicle import VehicleCostService
     from app.services.quotation_automation import (
         create_inbox_quotation,
-        deliver_approved_quotation,
-        record_quote_thread_reply,
     )
     from email_extractor.models import EmailRecord
 
@@ -128,11 +126,6 @@ def test_gmail_material_to_vehicle_quote_and_confirmation_flow(monkeypatch):
             "source": "OSRM / OpenStreetMap / DOT Highway Circuity",
         }),
     )
-
-    sent_messages = []
-    def _fake_sender(to, subject, text, **kwargs):
-        sent_messages.append({"to": to, "subject": subject, "text": text, **kwargs})
-        return {"message_id": "<quote-confirm-1@freightiq.local>"}
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -177,46 +170,16 @@ def test_gmail_material_to_vehicle_quote_and_confirmation_flow(monkeypatch):
     session.add(rfq)
     session.commit()
 
-    # 3. Auto-select vehicle from material, calculate cost, and auto-approve
+    # 3. Auto-select vehicle and calculate cost, but leave approval to the broker
     quote, auto_send = create_inbox_quotation(session, rfq, allow_auto_send=True)
-    assert auto_send is True
-    assert quote.status == "APPROVED"
+    assert auto_send is False
+    assert quote.status == "PENDING_REVIEW"
+    assert "human_approval_required" in quote.result["automatic_workflow"]["mandatory_missing_fields"]
     assert rfq.equipment_type == "53' Refrigerated (Reefer)"
     assert quote.result["shipment"]["normalized_equipment"] == "REEFER"
     assert quote.result["shipment"]["vehicle_selection_source"] == "MATERIAL_MATCH"
-    assert quote.approved_amount > Decimal("0")
-
-    # 4. Send quote email + PDF to customer for confirmation
-    delivery = deliver_approved_quotation(session, quote, rfq, sender=_fake_sender)
-    assert delivery["sent"] is True
-    assert quote.status == "SENT"
-    assert rfq.customer_response_status == "AWAITING_REPLY"
-    assert len(sent_messages) == 1
-    assert "53' Refrigerated (Reefer)" in sent_messages[0]["text"]
-    assert "CONFIRM" in sent_messages[0]["text"]
-
-    # 5. Customer replies to confirm
-    reply = record_quote_thread_reply(
-        session,
-        "broker@example.com",
-        "INBOX",
-        "gmail-102",
-        {
-            "raw_headers": {"In-Reply-To": "<quote-confirm-1@freightiq.local>"},
-            "sender_email": "buyer@freshfoods.com",
-            "subject": "Re: Quote request for Frozen Produce LA to Dallas",
-            "body_text": "Confirmed, please proceed and book this load.",
-            "recipient_email": ["broker@example.com"],
-            "cc": [],
-            "bcc": [],
-        },
-        is_read=False,
-    )
-    session.commit()
-    session.refresh(rfq)
-    assert reply["customer_response_status"] == "ACCEPTED"
-    assert rfq.customer_response_status == "ACCEPTED"
-
+    assert quote.recommended_amount > Decimal("0")
+    assert quote.approved_amount is None
     session.close()
     engine.dispose()
 

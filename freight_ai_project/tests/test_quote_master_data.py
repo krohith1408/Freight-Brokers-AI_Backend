@@ -95,6 +95,18 @@ def test_approved_quote_sends_once_and_saves_quoted_status(monkeypatch):
         origin_state="CA", origin_zip="90001", destination_city="Dallas", destination_state="TX",
         destination_zip="75201", equipment_type="Dry Van", missing_fields=[], special_requirements=[],
         status="APPROVED", draft_quote_amount=3500.0, quote_currency="USD")
+    from app.services.quotation_automation import quote_approval_hash
+    from app.services.quote_service import QuoteService
+    breakdown = QuoteService.calculate_detailed_quote({
+        "origin_city": rfq.origin_city, "origin_state": rfq.origin_state, "origin_zip": rfq.origin_zip,
+        "destination_city": rfq.destination_city, "destination_state": rfq.destination_state,
+        "destination_zip": rfq.destination_zip, "equipment_type": rfq.equipment_type,
+        "missing_fields": [], "special_requirements": [],
+    })
+    rfq.carrier_cost_amount = breakdown["carrier_cost_total"]
+    rfq.quote_breakdown = {
+        "approval_hash": quote_approval_hash(rfq, rfq.draft_quote_amount, rfq.carrier_cost_amount),
+    }
     session.add(rfq); session.commit(); session.refresh(rfq)
 
     result = rfq_routes.send_customer_quote(rfq.id, session)

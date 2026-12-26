@@ -192,7 +192,8 @@ def test_quotation_review_approval_and_send_workflow(monkeypatch):
         customer_email="buyer@example.com", customer_name="Avery Buyer",
         origin_city="Los Angeles", origin_state="CA", origin_zip="90001",
         destination_city="Dallas", destination_state="TX", destination_zip="75201",
-        equipment_type="Dry Van", weight_lbs=35_000, missing_fields=[], special_requirements=[],
+        pickup_date="2026-12-28", equipment_type="Dry Van", commodity="industrial parts",
+        weight_lbs=35_000, missing_fields=[], special_requirements=[],
         status="PENDING_REVIEW",
     )
     session.add(rfq)

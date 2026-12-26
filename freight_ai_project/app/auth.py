@@ -54,5 +54,11 @@ def require_role(*allowed_roles):
 def authenticate_dependency(request: Request) -> dict:
     identity = getattr(request.state, "identity", None)
     if not identity:
-        raise HTTPException(status_code=401, detail="A valid API key or user bearer token is required")
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "A valid API key or user bearer token is required. "
+                "In Swagger, select Authorize and enter the API_SECRET_KEY as X-API-Key."
+            ),
+        )
     return identity

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.config import settings
+from app.services.csv_upload import read_validated_csv
 from app.models.operations import (
     AgencySettings,
     AgencyUser,
@@ -87,12 +88,19 @@ _require_broker = require_role("ADMIN", "BROKER")
 @router.post("/rates/import-csv", dependencies=[Depends(_require_broker)])
 async def import_lane_rates_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """FR-014: Import and validate broker historical lane rates CSV."""
-    content = (await file.read()).decode("utf-8", errors="replace")
-    reader = csv.DictReader(StringIO(content))
+    _, rows = await read_validated_csv(
+        file,
+        allowed_columns={
+            "origin_zip", "destination_zip", "origin_city", "origin_state", "destination_city",
+            "destination_state", "equipment_type", "carrier_cost", "customer_rate", "effective_date",
+        },
+        required_columns={"equipment_type", "carrier_cost", "customer_rate"},
+        require_any_columns={"origin_zip", "destination_zip", "origin_city", "destination_city"},
+    )
     imported = 0
     errors = []
     seen = set()
-    for idx, row in enumerate(reader, start=2):
+    for idx, row in enumerate(rows, start=2):
         try:
             equipment = (row.get("equipment_type") or "").strip()
             carrier_cost = float(row["carrier_cost"])
@@ -658,11 +666,17 @@ def reconcile_invoice_vs_rate_con(load_id: str, payload: InvoiceReconcileRequest
 @router.post("/customers/import-csv", dependencies=[Depends(_require_broker)])
 async def import_customers_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """Upload customer data & pricing rules CSV (customer_email, company_name, min_margin_percent, default_markup_percent, quote_expiry_hours)."""
-    content = (await file.read()).decode("utf-8", errors="replace")
-    reader = csv.DictReader(StringIO(content))
+    _, rows = await read_validated_csv(
+        file,
+        allowed_columns={
+            "customer_email", "company_name", "min_margin_percent", "default_markup_percent",
+            "quote_expiry_hours", "assumptions_text", "email_template",
+        },
+        required_columns={"customer_email"},
+    )
     imported = 0
     errors = []
-    for idx, row in enumerate(reader, start=2):
+    for idx, row in enumerate(rows, start=2):
         try:
             email_norm = (row.get("customer_email") or "").strip().casefold()
             if not email_norm or "@" not in email_norm:
@@ -684,6 +698,8 @@ async def import_customers_csv(file: UploadFile = File(...), db: Session = Depen
                 existing.quote_expiry_hours = expiry
                 if row.get("assumptions_text"):
                     existing.assumptions_text = row["assumptions_text"].strip()
+                if row.get("email_template"):
+                    existing.email_template = row["email_template"].strip()
             else:
                 db.add(CustomerPricingRule(
                     customer_email=email_norm,
@@ -692,6 +708,7 @@ async def import_customers_csv(file: UploadFile = File(...), db: Session = Depen
                     default_markup_percent=markup,
                     quote_expiry_hours=expiry,
                     assumptions_text=(row.get("assumptions_text") or "").strip() or None,
+                    email_template=(row.get("email_template") or "").strip() or None,
                 ))
             imported += 1
         except (ValueError, TypeError) as exc:
@@ -712,19 +729,13 @@ async def import_transport_vehicles_csv(file: UploadFile = File(...)):
     """Upload transport vehicles CSV to update master_data/transport_vehicles.csv and refresh cache."""
     from app.services.freight_engine.vehicle import VEHICLE_MASTER_CSV, VehicleCostService
 
-    content = (await file.read()).decode("utf-8", errors="replace")
-    reader = csv.DictReader(StringIO(content))
-    rows = list(reader)
-    if not rows:
-        raise HTTPException(422, "Uploaded CSV contains no vehicle rows")
-
     required_cols = {"vehicle_code", "vehicle_name", "max_payload_lbs"}
-    if not required_cols.issubset(set(reader.fieldnames or [])):
-        raise HTTPException(422, f"CSV must include columns: {sorted(required_cols)}")
-
     existing = {v["vehicle_code"]: v for v in VehicleCostService.load_vehicles()}
-    fieldnames = list(existing[next(iter(existing))].keys()) if existing else list(reader.fieldnames)
+    fieldnames = list(existing[next(iter(existing))].keys()) if existing else sorted(required_cols)
     fieldnames = [f for f in fieldnames if f != "parsed_aliases"]
+    _, rows = await read_validated_csv(
+        file, allowed_columns=set(fieldnames), required_columns=required_cols,
+    )
 
     added_or_updated = 0
     for row in rows:

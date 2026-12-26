@@ -32,6 +32,13 @@ from app.services.quotation_automation import quote_approval_hash, missing_appro
 
 router = APIRouter(prefix="/rfq", tags=["RFQ Upload & Management"], dependencies=[Depends(protect)])
 _require_broker = require_role("ADMIN", "BROKER")
+RFQ_DOCUMENT_EXTENSIONS = {".eml", ".msg", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp", ".txt"}
+RFQ_CSV_COLUMNS = {
+    "customer_name", "customer_email", "customer_phone", "customer_company",
+    "origin_city", "origin_state", "origin_zip", "destination_city", "destination_state",
+    "destination_zip", "pickup_date", "delivery_date", "equipment_type", "commodity",
+    "weight_lbs", "weight", "pallet_count", "pallets", "special_requirements",
+}
 
 
 def _parse_import_date(value):
@@ -84,7 +91,7 @@ async def upload_rfq_file(
     - Persists RFQ record with UUID
     """
     # 1. Save uploaded file securely
-    doc_meta = await FileStorageService.save_upload_file(file)
+    doc_meta = await FileStorageService.save_upload_file(file, RFQ_DOCUMENT_EXTENSIONS)
 
     # 2. Persist Document Record in Database with UUID
     doc_record = RFQDocument(
@@ -210,7 +217,7 @@ async def upload_rfq_file_and_send(
     from app.services.quotation_automation import create_inbox_quotation, deliver_approved_quotation
     from email_extractor.services.smtp_service import MailSendError
 
-    doc_meta = await FileStorageService.save_upload_file(file)
+    doc_meta = await FileStorageService.save_upload_file(file, RFQ_DOCUMENT_EXTENSIONS)
     doc_record = RFQDocument(
         id=doc_meta["id"],
         original_filename=doc_meta["original_filename"],
@@ -335,13 +342,15 @@ async def upload_csv_rfqs_and_send(
     db: Session = Depends(get_db),
 ):
     """Upload a CSV of RFQ records, calculate draft quotes, and hold them for broker review."""
-    import csv
-    from io import StringIO
+    from app.services.csv_upload import read_validated_csv
     from app.services.quotation_automation import create_inbox_quotation, deliver_approved_quotation
     from email_extractor.services.smtp_service import MailSendError
 
-    raw_bytes = await file.read()
-    rows = list(csv.DictReader(StringIO(raw_bytes.decode("utf-8", errors="replace"))))
+    _, rows = await read_validated_csv(
+        file,
+        allowed_columns=RFQ_CSV_COLUMNS,
+        require_any_columns={"customer_email", "origin_city", "origin_zip", "destination_city", "destination_zip"},
+    )
     results = []
     for idx, row in enumerate(rows, start=1):
         target_email = (recipient_email or row.get("customer_email") or "").strip() or None
