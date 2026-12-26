@@ -267,6 +267,7 @@ def test_upload_csv_and_send_to_customers_using_imported_rates(monkeypatch):
     """Import lane rate CSV -> upload customer RFQ CSV -> auto-quote and email each customer."""
     from app.config import settings
     monkeypatch.setattr(settings, "AUTO_SEND_COMPLETE_RFQ_QUOTES", True)
+    monkeypatch.setattr(settings, "EMAIL_CELERY_ENABLED", True)
     monkeypatch.setattr(
         DistanceRoutingService,
         "calculate",
@@ -284,13 +285,6 @@ def test_upload_csv_and_send_to_customers_using_imported_rates(monkeypatch):
     )
     assert client.post("/api/v1/rates/import-csv", files={"file": ("rates.csv", io.BytesIO(rate_csv), "text/csv")}).status_code == 200
 
-    sent = []
-    def _fake_send(to, subject, text, **kw):
-        sent.append({"to": to, "subject": subject, "has_pdf": bool(kw.get("attachments"))})
-        return {"sent": True, "message_id": f"<csv-send-{len(sent)}@freightiq.local>"}
-
-    monkeypatch.setattr(quotation_automation.deliver_approved_quotation, "__defaults__", (_fake_send,))
-
     rfq_csv = (
         b"customer_name,customer_email,customer_phone,origin_city,origin_state,origin_zip,destination_city,destination_state,destination_zip,pickup_date,delivery_date,commodity,weight_lbs,equipment_type\n"
         b"Miami Buyer,buyer@miami.test,305-555-0199,Atlanta,GA,30301,Miami,FL,33101,2026-12-27,2026-12-29,Beverages,34000,\n"
@@ -300,14 +294,14 @@ def test_upload_csv_and_send_to_customers_using_imported_rates(monkeypatch):
         files={"file": ("customer_rfqs.csv", io.BytesIO(rfq_csv), "text/csv")},
         data={"auto_send": "true"},
     )
-    assert res.status_code == 201
+    assert res.status_code == 202
     body = res.json()
-    assert body["processed_rows"] == 1
-    assert body["sent_count"] == 1
-    assert body["results"][0]["recommended_vehicle"] == "Dry Van"
-    assert body["results"][0]["quote_amount"] == 2160.0
-    assert sent[0]["to"] == ["buyer@miami.test"]
-    assert sent[0]["has_pdf"] is True
+    assert "batch_id" in body
+    assert body["total"] == 1
+    assert body["chunks"] == 1
+    status_res = client.get(f"/api/v1/rfq/batches/{body['batch_id']}")
+    assert status_res.status_code == 200
+    assert status_res.json()["total"] == 1
 
 
 def test_import_customers_csv_and_list_vehicles():

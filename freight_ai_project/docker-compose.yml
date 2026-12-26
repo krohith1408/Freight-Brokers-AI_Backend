@@ -108,6 +108,30 @@ services:
         condition: service_healthy
     command: ["celery", "-A", "email_queue.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=celery", "--concurrency=1"]
 
+  quote-calc-worker:
+    build: .
+    container_name: freight_brokers_quote_calc_worker
+    restart: unless-stopped
+    environment: *freight-app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: ["celery", "-A", "email_queue.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=quote_calc", "--concurrency=2"]
+
+  email-send-worker:
+    build: .
+    container_name: freight_brokers_email_send_worker
+    restart: unless-stopped
+    environment: *freight-app-environment
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: ["celery", "-A", "email_queue.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=email_send", "--concurrency=1"]
+
   email-sync-worker:
     build: .
     container_name: freight_brokers_email_sync_worker

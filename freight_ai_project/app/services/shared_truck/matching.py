@@ -360,15 +360,14 @@ def get_truck_active_stops(db: Session, truck_id: str) -> list[RouteStopNode]:
 
 
 def get_truck_onboard_bookings(db: Session, truck_id: str) -> list[Booking]:
-    """Return active bookings on a truck; CANCELLED counts only until its DROP stop is DONE."""
+    """Return active bookings on a truck, including goods awaiting COLLECT; CANCELLED counts only until DROP is DONE."""
     candidates = (
         db.query(Booking)
         .filter(Booking.truck_id == truck_id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"]))
         .all()
     )
-    if not candidates:
-        return []
     result: list[Booking] = []
+    seen_ids: set[str] = set()
     for b in candidates:
         if b.status == "CANCELLED":
             pending_drop = (
@@ -383,6 +382,28 @@ def get_truck_onboard_bookings(db: Session, truck_id: str) -> list[Booking]:
             if pending_drop is None:
                 continue
         result.append(b)
+        seen_ids.add(b.id)
+
+    # Include bookings with a pending/arrived COLLECT stop on this truck's active trip
+    # so material and sharing rules apply before physical handover completes.
+    active_trip = db.query(Trip.id).filter(Trip.truck_id == truck_id, Trip.status == "ACTIVE").first()
+    if active_trip:
+        collect_booking_ids = [
+            row[0]
+            for row in db.query(Stop.booking_id)
+            .filter(
+                Stop.trip_id == active_trip[0],
+                Stop.type == "COLLECT",
+                Stop.status.in_(["PENDING", "ARRIVED"]),
+                Stop.booking_id.isnot(None),
+            )
+            .all()
+        ]
+        missing_ids = [bid for bid in collect_booking_ids if bid not in seen_ids]
+        if missing_ids:
+            for b in db.query(Booking).filter(Booking.id.in_(missing_ids)).all():
+                result.append(b)
+                seen_ids.add(b.id)
     return result
 
 

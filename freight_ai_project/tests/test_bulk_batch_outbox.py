@@ -33,6 +33,7 @@ def _override_db():
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
     monkeypatch.setattr(settings, "API_SECRET_KEY", "batch-test-key")
+    monkeypatch.setattr(settings, "EMAIL_CELERY_ENABLED", True)
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     prev = app.dependency_overrides.get(get_db)
@@ -59,7 +60,8 @@ def _sample_csv(rows: int = 3) -> bytes:
 def test_1_upload_csv_and_send_returns_202_with_batch_id_and_no_external_calls():
     with patch("email_extractor.services.smtp_service.send_email", side_effect=AssertionError("SMTP must not run in web request")), \
          patch("app.services.freight_engine.routing.httpx.get", side_effect=AssertionError("OSRM must not run in web request")), \
-         patch("app.services.freight_engine.location_resolution.httpx.get", side_effect=AssertionError("Nominatim must not run in web request")):
+         patch("app.services.freight_engine.location_resolution.httpx.get", side_effect=AssertionError("Nominatim must not run in web request")), \
+         patch("email_queue.tasks.process_csv_chunk.apply_async"):
         t0 = time.monotonic()
         res = client.post(
             "/api/v1/rfq/upload-csv-and-send",

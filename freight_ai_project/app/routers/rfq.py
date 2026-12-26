@@ -349,6 +349,12 @@ async def upload_csv_rfqs_and_send(
     from app.models.batch import BulkBatch
     from app.services.csv_upload import read_validated_csv
 
+    if not settings.EMAIL_CELERY_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Bulk CSV upload requires Celery workers (EMAIL_CELERY_ENABLED=true)",
+        )
+
     raw_bytes = await file.read()
     if len(raw_bytes) > settings.CSV_MAX_UPLOAD_BYTES:
         raise HTTPException(
@@ -398,6 +404,7 @@ async def upload_csv_rfqs_and_send(
                 process_csv_chunk.apply_async(
                     args=[batch.id, chunk, bool(auto_send), batch.recipient_email_override],
                     queue="quote_calc",
+                    retry=False,
                 )
             except Exception as exc:
                 batch.error_message = f"Queue publish failed: {exc}"[:2000]

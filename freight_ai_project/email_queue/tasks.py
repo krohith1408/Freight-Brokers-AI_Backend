@@ -128,40 +128,35 @@ def republish_pending_outbox(batch_limit: int = 500):
 
 @celery_app.task(name="email_queue.process_csv_chunk")
 def process_csv_chunk(batch_id: str, rows: list[dict], auto_send: bool = False, recipient_override: str | None = None):
-    """Process a chunk of CSV RFQ rows: load lane rates once, bulk insert RFQs/quotes/outbox rows."""
+    """Process a chunk of CSV RFQ rows using the exact same create_inbox_quotation gates as inbox email."""
+    import json
     import math
-    from decimal import Decimal
-    from app.services.quotation_automation import quote_approval_hash
+    from app.services.quotation_automation import create_inbox_quotation
 
     with SessionLocal() as db:
         batch = db.query(BulkBatch).filter_by(id=batch_id).with_for_update().first()
         if not batch:
-            return {"processed": 0, "failed": 0}
+            return {"processed": 0, "failed": 0, "outbox_created": 0, "row_errors": []}
         batch.status = "PROCESSING"
         db.flush()
 
-        # Load lane rates ONCE per chunk for O(1) lookup instead of N queries.
-        rate_map: dict[tuple[str, str], LaneRateHistory] = {}
-        for rate in db.query(LaneRateHistory).order_by(LaneRateHistory.created_at.desc()).all():
-            oz = (rate.origin_zip or "").strip()
-            dz = (rate.destination_zip or "").strip()
-            if oz and dz and (oz, dz) not in rate_map:
-                rate_map[(oz, dz)] = rate
-
-        now = datetime.now(timezone.utc)
-        rfqs: list[RFQRecord] = []
-        quotes: list[QuotationCalculation] = []
-        outboxes: list[EmailOutbox] = []
         processed = 0
         failed = 0
+        outbox_created = 0
+        row_errors: list[dict] = []
 
-        for row in rows:
+        for idx, row in enumerate(rows, start=1):
             try:
                 email = (recipient_override or row.get("customer_email") or "").strip() or None
                 weight_raw = row.get("weight_lbs") or row.get("weight")
                 weight_val = float(weight_raw) if weight_raw not in (None, "") else None
                 if weight_val is not None and (not math.isfinite(weight_val) or weight_val <= 0):
-                    raise ValueError("weight_lbs must be positive")
+                    raise ValueError("weight_lbs must be a positive finite number")
+                pallets_raw = row.get("pallet_count") or row.get("pallets")
+                pallets_val = int(float(pallets_raw)) if pallets_raw not in (None, "") else None
+                if pallets_val is not None and pallets_val < 0:
+                    raise ValueError("pallet_count cannot be negative")
+
                 rfq = RFQRecord(
                     tenant_id=settings.MAPS_TENANT_ID or None,
                     source_type="MANUAL_UPLOAD",
@@ -171,6 +166,8 @@ def process_csv_chunk(batch_id: str, rows: list[dict], auto_send: bool = False, 
                     customer_name=(row.get("customer_name") or "").strip() or None,
                     customer_email=email,
                     customer_phone=(row.get("customer_phone") or "").strip() or None,
+                    phone_number=(row.get("customer_phone") or "").strip() or None,
+                    customer_company=(row.get("customer_company") or "").strip() or None,
                     origin_city=(row.get("origin_city") or "").strip() or None,
                     origin_state=(row.get("origin_state") or "").strip() or None,
                     origin_zip=(row.get("origin_zip") or "").strip() or None,
@@ -179,78 +176,56 @@ def process_csv_chunk(batch_id: str, rows: list[dict], auto_send: bool = False, 
                     destination_zip=(row.get("destination_zip") or "").strip() or None,
                     pickup_date=(row.get("pickup_date") or "").strip() or None,
                     delivery_date=(row.get("delivery_date") or "").strip() or None,
-                    equipment_type=(row.get("equipment_type") or "").strip() or "Dry Van",
+                    equipment_type=(row.get("equipment_type") or "").strip() or None,
                     commodity=(row.get("commodity") or "").strip() or None,
                     item_transport=(row.get("commodity") or "").strip() or None,
                     weight_lbs=weight_val,
                     weight=weight_val,
+                    pallet_count=pallets_val,
+                    special_requirements=[],
+                    missing_fields=[],
+                    evidence_map={"_extraction": {"provider": "csv_upload", "row": idx}},
                     status="PENDING_REVIEW",
                     quote_currency="USD",
                 )
-                rate = rate_map.get((rfq.origin_zip or "", rfq.destination_zip or ""))
-                rfqs.append(rfq)
+                db.add(rfq)
+                db.flush()
+
+                quotation, eligible = create_inbox_quotation(db, rfq, allow_auto_send=bool(auto_send))
                 processed += 1
-                if rate is not None and email:
-                    rec_amt = Decimal(str(rate.customer_rate)).quantize(Decimal("0.01"))
-                    cost_amt = Decimal(str(rate.carrier_cost)).quantize(Decimal("0.01"))
-                    eligible = bool(auto_send and settings.AUTO_SEND_COMPLETE_RFQ_QUOTES)
-                    rfq.status = "APPROVED" if eligible else "PENDING_REVIEW"
-                    rfq._pending_quote = (rec_amt, cost_amt, eligible, email)
-                else:
-                    rfq._pending_quote = None
-            except Exception:
+                if eligible and auto_send:
+                    idem_key = f"quote:{quotation.id}"
+                    if not db.query(EmailOutbox.id).filter_by(idempotency_key=idem_key).first():
+                        db.add(EmailOutbox(
+                            idempotency_key=idem_key,
+                            batch_id=batch.id,
+                            quotation_id=quotation.id,
+                            rfq_id=rfq.id,
+                            recipient_email=rfq.customer_email or "",
+                            status="PENDING",
+                        ))
+                        outbox_created += 1
+                db.flush()
+            except Exception as exc:
                 failed += 1
-
-        db.add_all(rfqs)
-        db.flush()
-
-        for rfq in rfqs:
-            pq = getattr(rfq, "_pending_quote", None)
-            if not pq:
-                continue
-            rec_amt, cost_amt, eligible, email = pq
-            q = QuotationCalculation(
-                rfq_id=rfq.id,
-                calculation_version="1.1.0",
-                status="APPROVED" if eligible else "PENDING_REVIEW",
-                input_snapshot={"origin_zip": rfq.origin_zip, "destination_zip": rfq.destination_zip},
-                result={"pricing": {"recommended_quote": float(rec_amt), "rate_source": "lane_rate_history_csv"}},
-                recommended_amount=rec_amt,
-                approved_amount=rec_amt if eligible else None,
-                carrier_cost_amount=cost_amt,
-                currency="USD",
-                automatic_send=eligible,
-                approved_at=now if eligible else None,
-                calculated_at=now,
-            )
-            if eligible:
-                q.approval_hash = quote_approval_hash(rfq, rec_amt, cost_amt)
-            quotes.append(q)
-            q._outbox_email = email if eligible else None
-            q._outbox_rfq_id = rfq.id
-
-        if quotes:
-            db.add_all(quotes)
-            db.flush()
-            for q in quotes:
-                if q._outbox_email:
-                    outboxes.append(EmailOutbox(
-                        idempotency_key=f"quote:{q.id}",
-                        batch_id=batch.id,
-                        quotation_id=q.id,
-                        rfq_id=q._outbox_rfq_id,
-                        recipient_email=q._outbox_email,
-                        status="PENDING",
-                    ))
-            if outboxes:
-                db.add_all(outboxes)
+                row_errors.append({"row": idx, "reason": str(exc)})
 
         batch.processed_rows = int(batch.processed_rows or 0) + processed
         batch.failed_count = int(batch.failed_count or 0) + failed
+        if row_errors:
+            existing = batch.error_message or ""
+            snippet = json.dumps(row_errors[:50])
+            batch.error_message = (existing + "\n" + snippet).strip()[:2000]
         if batch.processed_rows + batch.failed_count >= batch.total_rows:
             batch.status = "COMPLETED"
         db.commit()
-        return {"batch_id": batch.id, "processed": processed, "failed": failed, "outbox_created": len(outboxes)}
+        return {
+            "batch_id": batch.id,
+            "processed": processed,
+            "failed": failed,
+            "outbox_created": outbox_created,
+            "row_errors": row_errors,
+        }
 
 
 @celery_app.task(

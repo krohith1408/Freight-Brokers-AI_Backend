@@ -729,6 +729,12 @@ def report_breakdown(db: Session, truck_id: str, now: datetime | None = None) ->
             db.query(Stop).filter(Stop.booking_id == b.id, Stop.status != "DONE").delete(synchronize_session=False)
         transfer_ids.append(b.id)
     trip = db.query(Trip).filter(Trip.truck_id == truck.id, Trip.status == "ACTIVE").first()
+    if trip:
+        # Clean up any uncompleted COLLECT stops assigned to the newly broken truck.
+        db.query(Stop).filter(
+            Stop.trip_id == trip.id, Stop.type == "COLLECT", Stop.status != "DONE"
+        ).delete(synchronize_session=False)
+        db.flush()
     if trip and db.query(Stop).filter(
         Stop.trip_id == trip.id, Stop.status.in_(["PENDING", "ARRIVED"])
     ).count() == 0:
@@ -778,6 +784,18 @@ def transfer_booking_load(
     booking = db.query(Booking).filter_by(id=booking_id).with_for_update().first()
     if not booking or booking.truck_id != from_truck.id:
         raise ValueError("Booking is not assigned to the source truck")
+
+    existing_collect = (
+        db.query(Stop.id)
+        .filter(
+            Stop.booking_id == booking.id,
+            Stop.type == "COLLECT",
+            Stop.status.in_(["PENDING", "ARRIVED"]),
+        )
+        .first()
+    )
+    if existing_collect is not None:
+        raise ProofVerificationError("Booking already has a pending transfer COLLECT stop")
 
     drop_stop = (
         db.query(Stop)
