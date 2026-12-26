@@ -10,7 +10,13 @@ from sqlalchemy.orm import Session
 from app.models.shared_truck import (
     Booking, Driver, LogisticsCompany, Offer, SharedTruckSettings, Stop, Trip, Truck
 )
-from app.services.shared_truck.us_truck_capacity import Load, check_route as check_us_route, kg_to_lb, resolve_truck_type
+from app.services.shared_truck.us_truck_capacity import (
+    CATALOG,
+    Load,
+    check_route as check_us_route,
+    kg_to_lb,
+    resolve_truck_type,
+)
 
 INCOMPATIBLE_MATERIAL_PAIRS = {
     ("FOOD", "CHEMICAL"),
@@ -72,29 +78,29 @@ def us_capacity_check(db: Session, truck: Truck, route: Sequence[RouteStopNode])
     elif capacity.kind == "BULK":
         required_measurements += [truck.measured_bulk_cuft]
     if any(value is None or value == [] for value in required_measurements):
-        truck.capacity_review_required = True
         return False, "truck measurements require review"
 
     ids = {node.booking_id for node in route if node.booking_id}
     bookings = {b.id: b for b in db.query(Booking).filter(Booking.id.in_(ids)).all()} if ids else {}
-    onboard_ids = {
-        b.id for b in db.query(Booking).filter(
-            Booking.truck_id == truck.id, Booking.status.in_(["PICKED_UP", "CANCELLED"])
-        ).all()
-    }
+    onboard_bookings = [
+        b for b in get_truck_onboard_bookings(db, truck.id)
+        if b.status in {"PICKED_UP", "CANCELLED"}
+    ]
+    onboard_ids = {b.id for b in onboard_bookings}
+    for b in onboard_bookings:
+        bookings.setdefault(b.id, b)
     loads: dict[str, Load] = {}
     for booking_id in ids | onboard_ids:
         booking = bookings.get(booking_id)
-        if booking is None and booking_id in onboard_ids:
-            booking = db.query(Booking).filter_by(id=booking_id).first()
         if booking is None:
             continue
+        if booking.cargo_kind and booking.cargo_kind != capacity.kind:
+            return False, "truck kind does not match booking cargo kind"
         if booking.capacity_review_required:
             return False, "cargo measurements require review"
         weight_lb = float(booking.weight_lb) if booking.weight_lb is not None else kg_to_lb(booking.weight_kg)
         if capacity.kind in {"BOX", "DECK"}:
             if not all((booking.pieces, booking.piece_length_in, booking.piece_width_in, booking.piece_height_in)):
-                booking.capacity_review_required = True
                 return False, "piece dimensions require review"
             loads[booking.id] = Load(
                 booking.id, weight_lb, qty=booking.pieces,
@@ -103,12 +109,10 @@ def us_capacity_check(db: Session, truck: Truck, route: Sequence[RouteStopNode])
             )
         elif capacity.kind == "TANK":
             if not booking.gallons or not booking.product:
-                booking.capacity_review_required = True
                 return False, "tank gallons and product require review"
             loads[booking.id] = Load(booking.id, weight_lb, gallons=booking.gallons, product=booking.product)
         elif capacity.kind == "BULK":
             if not booking.bulk_cuft or not booking.product:
-                booking.capacity_review_required = True
                 return False, "bulk cubic feet and product require review"
             loads[booking.id] = Load(booking.id, weight_lb, cuft=booking.bulk_cuft, product=booking.product)
         else:
@@ -341,16 +345,35 @@ def get_truck_active_stops(db: Session, truck_id: str) -> list[RouteStopNode]:
     ]
 
 
-def get_truck_onboard_materials(db: Session, truck_id: str) -> list[str]:
-    active_bookings = (
-        db.query(Booking.material_type)
-        # A cancellation after pickup does not physically unload the cargo.
-        # cancel_booking keeps truck_id set in that case, so it remains part of
-        # compatibility checks until its route drop is completed.
+def get_truck_onboard_bookings(db: Session, truck_id: str) -> list[Booking]:
+    """Return active bookings on a truck; CANCELLED counts only until its DROP stop is DONE."""
+    candidates = (
+        db.query(Booking)
         .filter(Booking.truck_id == truck_id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"]))
         .all()
     )
-    return [row[0] for row in active_bookings if row[0]]
+    if not candidates:
+        return []
+    result: list[Booking] = []
+    for b in candidates:
+        if b.status == "CANCELLED":
+            pending_drop = (
+                db.query(Stop.id)
+                .filter(
+                    Stop.booking_id == b.id,
+                    Stop.type == "DROP",
+                    Stop.status != "DONE",
+                )
+                .first()
+            )
+            if pending_drop is None:
+                continue
+        result.append(b)
+    return result
+
+
+def get_truck_onboard_materials(db: Session, truck_id: str) -> list[str]:
+    return [b.material_type for b in get_truck_onboard_bookings(db, truck_id) if b.material_type]
 
 
 def is_truck_dispatch_ready(db: Session, truck: Truck) -> bool:
@@ -402,15 +425,15 @@ def find_trucks(db: Session, booking: Booking, now: datetime) -> list[MatchResul
     for t in trucks:
         if not is_truck_dispatch_ready(db, t):
             continue
+        if booking.cargo_kind and t.truck_type_code:
+            spec = CATALOG.get(t.truck_type_code.strip().upper())
+            if spec is not None and spec.kind != booking.cargo_kind:
+                continue
         if t.id in rejected_truck_ids or t.id in pending_truck_ids:
             continue
         driver = db.query(Driver).filter(Driver.truck_id == t.id).first()
-        active_bookings = (
-            db.query(Booking)
-            .filter(Booking.truck_id == t.id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"]))
-            .all()
-        )
-        materials = get_truck_onboard_materials(db, t.id)
+        active_bookings = get_truck_onboard_bookings(db, t.id)
+        materials = [b.material_type for b in active_bookings if b.material_type]
         if not compatible(t, booking, materials, driver, now, cfg, active_bookings):
             continue
         stops = get_truck_active_stops(db, t.id)

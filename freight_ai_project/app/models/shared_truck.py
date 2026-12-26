@@ -185,6 +185,8 @@ class Booking(Base):
     drop_otp = Column(String(16), default=_otp, nullable=False)
     pickup_otp_attempts = Column(Integer, default=0, server_default=text("0"), nullable=False)
     drop_otp_attempts = Column(Integer, default=0, server_default=text("0"), nullable=False)
+    pickup_otp_sent_at = Column(DateTime, nullable=True)
+    drop_otp_sent_at = Column(DateTime, nullable=True)
     actual_weight_kg = Column(Float, nullable=True)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

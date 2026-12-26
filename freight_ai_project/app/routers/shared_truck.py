@@ -1,20 +1,20 @@
 """Shared Truck Freight APIs (PDF Section 10 + Settings, Simulator Seed, & Recommendations)."""
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.shared_truck import (
     Booking, Driver, LogisticsCompany, Offer, SharedCustomer, SharedTruckSettings,
-    Stop, Trip, Truck, TruckCustomerAssignment, TruckDriverAssignment, TruckType
+    Stop, Trip, Truck, TruckCustomerAssignment, TruckDriverAssignment, TruckType, _otp
 )
 from app.auth import authenticate_dependency
 from math import isfinite
-from app.services.shared_truck.matching import calculate_booking_price, get_settings
+from app.services.shared_truck.matching import calculate_booking_price, get_settings, get_truck_onboard_bookings
 from app.services.shared_truck.us_truck_capacity import (
     CATALOG,
     cuft_to_m3,
@@ -37,6 +37,7 @@ from app.services.shared_truck.operations import (
     recommend_for_truck,
     reject_offer,
     report_breakdown,
+    transfer_booking_load,
     update_truck_location,
 )
 from email_extractor.api.routes import protect
@@ -323,11 +324,36 @@ class LocationUpdate(BaseModel):
     speed: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
+class ActualMeasurements(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    weight_lb: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    pieces: Optional[int] = Field(default=None, gt=0)
+    piece_length_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    piece_width_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    piece_height_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    gallons: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    bulk_cuft: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    product: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+
 class StopCompleteRequest(BaseModel):
     otp: str
     photo_url: str
     actual_weight_kg: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
-    actual_measurements: Optional[dict] = None
+    actual_measurements: Optional[ActualMeasurements] = None
+
+
+class OtpResendRequest(BaseModel):
+    event: Literal["pickup", "delivery"]
+
+
+class LoadTransferRequest(BaseModel):
+    booking_id: str
+    to_truck_id: str
+
+
+OTP_RESEND_COOLDOWN_SECONDS = 60
 
 
 @router.get("/settings", dependencies=[Depends(require_role("ADMIN", "BROKER", "VIEWER"))])
@@ -473,7 +499,11 @@ def update_truck_lifecycle(truck_id: str, payload: TruckLifecycleUpdate, db: Ses
         return truck
     truck.lifecycle_status = payload.lifecycle_status
     if payload.lifecycle_status in {"READY_TO_LOAD", "REPAIRED"} and truck.status == "BREAKDOWN":
-        truck.status = "IDLE"
+        has_goods = any(
+            b.status in {"PICKED_UP", "CANCELLED"}
+            for b in get_truck_onboard_bookings(db, truck.id)
+        )
+        truck.status = "ON_TRIP" if has_goods else "IDLE"
         truck.version += 1
     db.commit()
     db.refresh(truck)
@@ -666,6 +696,59 @@ def cancel_booking_route(booking_id: str, db: Session = Depends(get_db), identit
         raise HTTPException(status_code, msg) from exc
 
 
+@router.post("/bookings/{booking_id}/otp/resend", dependencies=[Depends(_require_broker)])
+def resend_booking_otp(
+    booking_id: str,
+    payload: OtpResendRequest,
+    db: Session = Depends(get_db),
+    identity: dict = Depends(authenticate_dependency),
+):
+    booking = db.query(Booking).filter_by(id=booking_id).first()
+    if booking is None:
+        raise HTTPException(404, "Booking not found")
+    _check_booking_owner(db, booking, identity)
+    customer = db.query(SharedCustomer).filter_by(id=booking.customer_id).first()
+    if customer is None or not customer.phone:
+        raise HTTPException(422, "Customer phone number is missing")
+
+    now = datetime.utcnow()
+    if payload.event == "pickup":
+        sent_field, otp_field, attempts_field = "pickup_otp_sent_at", "pickup_otp", "pickup_otp_attempts"
+        sender = send_customer_pickup_otp
+    else:
+        sent_field, otp_field, attempts_field = "drop_otp_sent_at", "drop_otp", "drop_otp_attempts"
+        sender = send_customer_delivery_otp
+
+    last_sent = getattr(booking, sent_field)
+    if last_sent is not None and (now - last_sent).total_seconds() < OTP_RESEND_COOLDOWN_SECONDS:
+        raise HTTPException(429, "OTP resend rate limit exceeded; please wait before requesting again")
+
+    new_otp = _otp()
+    setattr(booking, otp_field, new_otp)
+    setattr(booking, attempts_field, 0)
+    setattr(booking, sent_field, now)
+    db.commit()
+    sent = sender(customer.phone, new_otp)
+    return {"booking_id": booking.id, "event": payload.event, "sent": sent}
+
+
+@router.post("/trucks/{truck_id}/transfer", dependencies=[Depends(_require_broker)])
+def transfer_truck_load_route(
+    truck_id: str,
+    payload: LoadTransferRequest,
+    db: Session = Depends(get_db),
+    identity: dict = Depends(authenticate_dependency),
+):
+    _check_truck_owner(db, truck_id, identity)
+    _check_truck_owner(db, payload.to_truck_id, identity)
+    try:
+        return transfer_booking_load(db, truck_id, payload.booking_id, payload.to_truck_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except ProofVerificationError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 @router.post("/trips", status_code=201, dependencies=[Depends(_require_broker)])
 def start_trip(payload: TripCreate, db: Session = Depends(get_db), identity: dict = Depends(authenticate_dependency)):
     truck = _check_truck_owner(db, payload.truck_id, identity)
@@ -772,7 +855,7 @@ def complete_stop_route(stop_id: str, payload: StopCompleteRequest, db: Session 
             payload.otp,
             payload.photo_url,
             payload.actual_weight_kg,
-            payload.actual_measurements,
+            payload.actual_measurements.model_dump(exclude_none=True) if payload.actual_measurements else None,
         )
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc

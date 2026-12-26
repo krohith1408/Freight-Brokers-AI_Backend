@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.shared_truck import (
@@ -17,6 +18,7 @@ from app.services.shared_truck.matching import (
     find_trucks,
     get_settings,
     get_truck_active_stops,
+    get_truck_onboard_bookings,
     get_truck_onboard_materials,
     is_truck_dispatch_ready,
     travel_timedelta,
@@ -97,23 +99,33 @@ def match_and_offer_booking(db: Session, booking: Booking, now: datetime | None 
         return {"status": "SPLIT_REQUIRED", "booking_id": booking.id, "message": booking.notes}
 
     matches = find_trucks(db, booking, now)
-    if not matches:
-        booking.status = "WAITING"
-        db.flush()
-        return {"status": "WAITING", "booking_id": booking.id, "offer": None}
+    for best in matches:
+        # Lock candidate truck row before inserting offer; handle duplicate pending offers cleanly.
+        locked_truck = db.query(Truck).filter_by(id=best.truck.id).with_for_update().first()
+        if not locked_truck or locked_truck.status not in {"IDLE", "ON_TRIP"}:
+            continue
+        if db.query(Offer).filter(Offer.truck_id == locked_truck.id, Offer.status == "PENDING").first():
+            continue
+        try:
+            with db.begin_nested():
+                offer = _send_offer(db, booking, best, now, cfg)
+            return {
+                "status": "OFFERED",
+                "booking_id": booking.id,
+                "offer_id": offer.id,
+                "truck_id": best.truck.id,
+                "extra_km": best.extra_km,
+                "extra_time_min": best.extra_time_min,
+                "profit": best.profit,
+                "expires_at": offer.expires_at,
+            }
+        except IntegrityError:
+            booking.status = "WAITING"
+            continue
 
-    best = matches[0]
-    offer = _send_offer(db, booking, best, now, cfg)
-    return {
-        "status": "OFFERED",
-        "booking_id": booking.id,
-        "offer_id": offer.id,
-        "truck_id": best.truck.id,
-        "extra_km": best.extra_km,
-        "extra_time_min": best.extra_time_min,
-        "profit": best.profit,
-        "expires_at": offer.expires_at,
-    }
+    booking.status = "WAITING"
+    db.flush()
+    return {"status": "WAITING", "booking_id": booking.id, "offer": None}
 
 
 def _recalculate_etas(truck: Truck, stops: list[Stop], now: datetime, avg_speed_kmh: float) -> list[dict]:
@@ -200,10 +212,8 @@ def accept_offer(db: Session, offer_id: str, now: datetime | None = None) -> dic
 
     stops = get_truck_active_stops(db, truck.id)
     driver = db.query(Driver).filter_by(truck_id=truck.id).first()
-    active_bookings = db.query(Booking).filter(
-        Booking.truck_id == truck.id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"])
-    ).all()
-    materials = get_truck_onboard_materials(db, truck.id)
+    active_bookings = get_truck_onboard_bookings(db, truck.id)
+    materials = [b.material_type for b in active_bookings if b.material_type]
     if not is_truck_dispatch_ready(db, truck) or not compatible(truck, booking, materials, driver, now, cfg, active_bookings):
         match = None
     else:
@@ -324,11 +334,7 @@ def recommend_for_truck(db: Session, truck: Truck, now: datetime | None = None) 
             continue
         if db.query(Offer).filter(Offer.booking_id == b.id, Offer.status == "PENDING").first():
             continue
-        active_bookings = (
-            db.query(Booking)
-            .filter(Booking.truck_id == truck.id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"]))
-            .all()
-        )
+        active_bookings = get_truck_onboard_bookings(db, truck.id)
         if not compatible(truck, b, materials, driver, now, cfg, active_bookings):
             continue
         near_truck = distance_km(truck.current_lat, truck.current_lng, b.pickup_lat, b.pickup_lng) <= cfg.search_radius_km
@@ -411,11 +417,20 @@ def complete_stop(
                 if isinstance(value, (int, float)) and value <= 0:
                     raise ProofVerificationError(f"{key} must be above zero")
                 setattr(booking, key, value)
-        if booking.weight_lb is not None:
-            booking.weight_kg = lb_to_kg(booking.weight_lb)
-            effective_weight = booking.weight_kg
+        if "weight_lb" in actual_measurements and actual_measurements["weight_lb"] is not None:
+            effective_weight = lb_to_kg(booking.weight_lb)
+            booking.weight_kg = effective_weight
+            booking.actual_weight_kg = effective_weight
+        elif actual_weight_kg is not None:
+            effective_weight = float(actual_weight_kg)
+            booking.weight_kg = effective_weight
+            booking.weight_lb = kg_to_lb(effective_weight)
+            booking.actual_weight_kg = effective_weight
+        elif booking.weight_lb is not None:
+            effective_weight = lb_to_kg(booking.weight_lb)
+            booking.weight_kg = effective_weight
         else:
-            effective_weight = float(actual_weight_kg) if actual_weight_kg is not None else float(booking.weight_kg)
+            effective_weight = float(booking.weight_kg)
             booking.weight_lb = kg_to_lb(effective_weight)
         if booking.cargo_kind in {"BOX", "DECK"} and all((booking.pieces, booking.piece_length_in, booking.piece_width_in, booking.piece_height_in)):
             booking.volume_m3 = cuin_to_m3(booking.pieces * booking.piece_length_in * booking.piece_width_in * booking.piece_height_in)
@@ -588,6 +603,108 @@ def report_breakdown(db: Session, truck_id: str, now: datetime | None = None) ->
         trip.ended_at = now
     db.commit()
     return {"truck_id": truck.id, "status": "BREAKDOWN", "affected_bookings": transfer_ids}
+
+
+def transfer_booking_load(
+    db: Session,
+    from_truck_id: str,
+    booking_id: str,
+    to_truck_id: str,
+    now: datetime | None = None,
+) -> dict:
+    """Transfer a physically loaded booking (e.g., after breakdown) onto a rescue truck."""
+    now = now or datetime.utcnow()
+    if from_truck_id == to_truck_id:
+        raise ValueError("Source and destination trucks must be different")
+
+    cfg = get_settings(db)
+    # Lock trucks in deterministic id order to avoid deadlocks under concurrency.
+    ids_sorted = sorted((from_truck_id, to_truck_id))
+    locked = {
+        t.id: t
+        for t in db.query(Truck).filter(Truck.id.in_(ids_sorted)).order_by(Truck.id.asc()).with_for_update().all()
+    }
+    from_truck = locked.get(from_truck_id)
+    to_truck = locked.get(to_truck_id)
+    if not from_truck or not to_truck:
+        raise ValueError("Truck not found")
+
+    booking = db.query(Booking).filter_by(id=booking_id).with_for_update().first()
+    if not booking or booking.truck_id != from_truck.id:
+        raise ValueError("Booking is not assigned to the source truck")
+
+    drop_stop = (
+        db.query(Stop)
+        .filter(Stop.booking_id == booking.id, Stop.type == "DROP", Stop.status != "DONE")
+        .first()
+    )
+    if booking.status not in {"PICKED_UP", "CANCELLED"} or drop_stop is None:
+        raise ProofVerificationError("Only loaded cargo with a pending drop stop can be transferred")
+
+    if not is_truck_dispatch_ready(db, to_truck) or to_truck.status not in {"IDLE", "ON_TRIP"}:
+        raise ProofVerificationError("Destination truck is not available for transfer")
+
+    if (float(to_truck.load_kg or 0.0) + float(booking.weight_kg)) > float(to_truck.max_weight_kg):
+        raise ProofVerificationError("Destination truck does not have enough weight capacity")
+    if (float(to_truck.load_m3 or 0.0) + float(booking.volume_m3)) > float(to_truck.max_volume_m3):
+        raise ProofVerificationError("Destination truck does not have enough volume capacity")
+
+    driver = db.query(Driver).filter_by(truck_id=to_truck.id).first()
+    active_on_target = get_truck_onboard_bookings(db, to_truck.id)
+    target_materials = [b.material_type for b in active_on_target if b.material_type]
+    if not compatible(to_truck, booking, target_materials, driver, now, cfg, active_on_target):
+        raise ProofVerificationError("Destination truck is not compatible with this cargo")
+
+    old_trip = db.query(Trip).filter_by(id=drop_stop.trip_id).first()
+    new_trip = db.query(Trip).filter(Trip.truck_id == to_truck.id, Trip.status == "ACTIVE").first()
+    if new_trip is None:
+        new_trip = Trip(truck_id=to_truck.id, driver_id=driver.id if driver else None, status="ACTIVE", started_at=now)
+        db.add(new_trip)
+        db.flush()
+
+    next_seq = (
+        db.query(Stop).filter(Stop.trip_id == new_trip.id).count() + 1
+    )
+    drop_stop.trip_id = new_trip.id
+    drop_stop.seq = next_seq
+    drop_stop.status = "PENDING"
+
+    from_truck.load_kg = max(0.0, float(from_truck.load_kg or 0.0) - float(booking.weight_kg))
+    from_truck.load_m3 = max(0.0, float(from_truck.load_m3 or 0.0) - float(booking.volume_m3))
+    to_truck.load_kg = float(to_truck.load_kg or 0.0) + float(booking.weight_kg)
+    to_truck.load_m3 = float(to_truck.load_m3 or 0.0) + float(booking.volume_m3)
+    to_truck.status = "ON_TRIP"
+    to_truck.version += 1
+
+    booking.truck_id = to_truck.id
+    booking.notes = f"Transferred from truck {from_truck.reg_no} to {to_truck.reg_no}"
+    assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
+    if assignment:
+        assignment.truck_id = to_truck.id
+
+    db.flush()
+    if old_trip:
+        remaining = db.query(Stop).filter(
+            Stop.trip_id == old_trip.id, Stop.status.in_(["PENDING", "ARRIVED"])
+        ).count()
+        if remaining == 0:
+            old_trip.status = "COMPLETED"
+            old_trip.ended_at = now
+            if from_truck.status != "BREAKDOWN":
+                from_truck.status = "IDLE"
+    if from_truck.status != "BREAKDOWN" and not get_truck_onboard_bookings(db, from_truck.id):
+        from_truck.status = "IDLE"
+    from_truck.version += 1
+    db.commit()
+
+    return {
+        "booking_id": booking.id,
+        "from_truck_id": from_truck.id,
+        "to_truck_id": to_truck.id,
+        "to_trip_id": new_trip.id,
+        "from_truck_status": from_truck.status,
+        "to_truck_status": to_truck.status,
+    }
 
 
 def expire_stale_offers_and_bookings(db: Session, now: datetime | None = None) -> dict:

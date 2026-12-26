@@ -114,6 +114,20 @@ def resolve_truck_type(code: str, **measured) -> TruckType:
 
 TANK_FILL = 0.95  # leave room for liquid expansion; confirm per product
 
+APPROVED_FOOD_TANKER_PRODUCTS = {
+    "milk", "cream", "dairy", "whey", "liquid_egg",
+    "water", "drinking_water", "potable_water",
+    "juice", "orange_juice", "apple_juice",
+    "edible_oil", "food_grade_oil", "vegetable_oil", "olive_oil",
+    "soybean_oil", "corn_oil", "canola_oil", "sunflower_oil", "palm_oil",
+    "liquid_sugar", "corn_syrup", "honey", "molasses",
+    "wine", "beer", "vinegar",
+}
+
+
+def _normalize_product(name: str) -> str:
+    return (name or "").strip().casefold().replace("-", "_").replace(" ", "_")
+
 def floor_inches(t: TruckType, x: Load):
     """Trailer length this load uses, or None if a piece cannot fit."""
     if x.qty <= 0 or any(not isfinite(v) or v <= 0 for v in (x.length, x.width, x.height)):
@@ -159,12 +173,10 @@ def check_route(t: TruckType, stops: list, onboard: list = ()) -> tuple:
 
     def check_product(x):
         nonlocal current_product, cleaning_available
-        product = (x.product or "").strip().casefold()
+        product = _normalize_product(x.product)
         if not product:
-            return True
-        if t.kind == "TANK" and "food" in t.code.casefold() and any(
-            token in product for token in ("chemical", "acid", "solvent", "corrosive")
-        ):
+            return not (t.kind == "TANK" and "food" in t.code.casefold())
+        if t.kind == "TANK" and "food" in t.code.casefold() and product not in APPROVED_FOOD_TANKER_PRODUCTS:
             return False
         if current_product and current_product != product:
             if not cleaning_available:
