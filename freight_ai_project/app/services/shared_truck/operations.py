@@ -21,6 +21,7 @@ from app.services.shared_truck.matching import (
     get_truck_onboard_bookings,
     get_truck_onboard_materials,
     is_truck_dispatch_ready,
+    route_km,
     travel_timedelta,
     us_capacity_check,
 )
@@ -383,28 +384,78 @@ def complete_stop(
     if earlier_stops:
         raise ProofVerificationError("Stops must be completed in trip order")
 
-    if stop.type in {"PICKUP", "DROP"}:
+    if stop.type in {"PICKUP", "COLLECT", "DROP"}:
         if not photo_url or not photo_url.strip():
-            raise ProofVerificationError("Photo proof is required (GPS alone cannot complete pickup/delivery)")
+            raise ProofVerificationError("Photo proof is required (GPS alone cannot complete pickup/collect/delivery)")
         if stop.type == "DROP":
             pickup = db.query(Stop).filter(
                 Stop.trip_id == trip.id,
                 Stop.booking_id == stop.booking_id,
-                Stop.type == "PICKUP",
+                Stop.type.in_(["PICKUP", "COLLECT"]),
             ).first()
             pickup_completed = pickup is not None and pickup.status == "DONE"
             already_onboard = booking is not None and booking.status in {"PICKED_UP", "CANCELLED", "DELIVERED"}
             if not pickup_completed and not already_onboard:
                 raise ProofVerificationError("Booking must be picked up before delivery")
-        attempts_field = "pickup_otp_attempts" if stop.type == "PICKUP" else "drop_otp_attempts"
-        current_attempts = int(getattr(booking, attempts_field, 0) or 0)
-        if current_attempts >= MAX_OTP_ATTEMPTS:
-            raise OtpAttemptsExceededError("Too many invalid OTP attempts for this stop")
-        expected_otp = booking.pickup_otp if stop.type == "PICKUP" else booking.drop_otp
-        if not otp or otp.strip() != expected_otp:
-            setattr(booking, attempts_field, current_attempts + 1)
-            db.commit()
-            raise ProofVerificationError("Invalid OTP for stop completion")
+        if stop.type == "COLLECT":
+            attempts = int(booking.transfer_handover_attempts or 0)
+            if attempts >= MAX_OTP_ATTEMPTS:
+                raise OtpAttemptsExceededError("Too many invalid handover code attempts")
+            if (
+                not booking.transfer_handover_code
+                or not otp
+                or otp.strip() != booking.transfer_handover_code
+                or (booking.transfer_to_truck_id and booking.transfer_to_truck_id != truck.id)
+                or (booking.transfer_from_truck_id and booking.transfer_from_truck_id != booking.truck_id)
+                or (booking.transfer_code_expires_at and now > booking.transfer_code_expires_at)
+            ):
+                booking.transfer_handover_attempts = attempts + 1
+                db.commit()
+                raise ProofVerificationError("Invalid or expired handover code for COLLECT stop")
+        else:
+            attempts_field = "pickup_otp_attempts" if stop.type == "PICKUP" else "drop_otp_attempts"
+            current_attempts = int(getattr(booking, attempts_field, 0) or 0)
+            if current_attempts >= MAX_OTP_ATTEMPTS:
+                raise OtpAttemptsExceededError("Too many invalid OTP attempts for this stop")
+            expected_otp = booking.pickup_otp if stop.type == "PICKUP" else booking.drop_otp
+            if not otp or otp.strip() != expected_otp:
+                setattr(booking, attempts_field, current_attempts + 1)
+                db.commit()
+                raise ProofVerificationError("Invalid OTP for stop completion")
+
+    if stop.type == "COLLECT" and booking is not None:
+        from_truck = db.query(Truck).filter_by(id=booking.truck_id).with_for_update().first()
+        old_trip = (
+            db.query(Trip).filter(Trip.truck_id == from_truck.id, Trip.status == "ACTIVE").first()
+            if from_truck else None
+        )
+        if from_truck:
+            from_truck.load_kg = max(0.0, float(from_truck.load_kg or 0.0) - float(booking.weight_kg))
+            from_truck.load_m3 = max(0.0, float(from_truck.load_m3 or 0.0) - float(booking.volume_m3))
+            from_truck.version += 1
+        truck.load_kg = float(truck.load_kg or 0.0) + float(booking.weight_kg)
+        truck.load_m3 = float(truck.load_m3 or 0.0) + float(booking.volume_m3)
+        truck.status = "ON_TRIP"
+        booking.truck_id = truck.id
+        booking.transfer_handover_photo = photo_url.strip()
+        booking.transfer_handover_code = None
+        booking.transfer_from_truck_id = None
+        booking.transfer_to_truck_id = None
+        booking.transfer_code_expires_at = None
+        booking.notes = (
+            f"Transferred from truck {from_truck.reg_no} to {truck.reg_no}"
+            if from_truck else f"Collected by truck {truck.reg_no}"
+        )
+        assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
+        if assignment:
+            assignment.truck_id = truck.id
+        if old_trip:
+            remaining_old = db.query(Stop).filter(
+                Stop.trip_id == old_trip.id, Stop.status.in_(["PENDING", "ARRIVED"])
+            ).count()
+            if remaining_old == 0:
+                old_trip.status = "COMPLETED"
+                old_trip.ended_at = now
 
     if stop.type == "PICKUP" and booking is not None:
         actual_measurements = actual_measurements or {}
@@ -660,6 +711,9 @@ def report_breakdown(db: Session, truck_id: str, now: datetime | None = None) ->
 
     truck.status = "BREAKDOWN"
     truck.lifecycle_status = "UNDER_REPAIR"
+    truck.breakdown_lat = truck.current_lat
+    truck.breakdown_lng = truck.current_lng
+    truck.breakdown_at = now
     truck.version += 1
     for off in db.query(Offer).filter(Offer.truck_id == truck.id, Offer.status == "PENDING").all():
         off.status = "EXPIRED"
@@ -693,14 +747,14 @@ def transfer_booking_load(
     handover_code: str | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Transfer a physically loaded booking from a BREAKDOWN truck onto a rescue truck."""
+    """Schedule a breakdown transfer by inserting a COLLECT stop (at breakdown location) before DROP.
+
+    The load physically stays on from_truck until the COLLECT stop is completed
+    with the bound, unexpired handover code and photo proof.
+    """
     now = now or datetime.utcnow()
     if from_truck_id == to_truck_id:
         raise ValueError("Source and destination trucks must be different")
-    if not (handover_photo_url and handover_photo_url.strip()):
-        raise ProofVerificationError("Handover photo proof is required for load transfer")
-    if not (handover_code and handover_code.strip()):
-        raise ProofVerificationError("Handover verification code is required for load transfer")
 
     cfg = get_settings(db)
     # Lock trucks in deterministic id order to avoid deadlocks under concurrency.
@@ -716,18 +770,14 @@ def transfer_booking_load(
     if from_truck.status != "BREAKDOWN":
         raise ProofVerificationError("Load transfer is allowed only from a BREAKDOWN truck")
 
+    breakdown_lat = from_truck.breakdown_lat if from_truck.breakdown_lat is not None else from_truck.current_lat
+    breakdown_lng = from_truck.breakdown_lng if from_truck.breakdown_lng is not None else from_truck.current_lng
+    if breakdown_lat is None or breakdown_lng is None:
+        raise ProofVerificationError("Breakdown truck location is unavailable for COLLECT stop")
+
     booking = db.query(Booking).filter_by(id=booking_id).with_for_update().first()
     if not booking or booking.truck_id != from_truck.id:
         raise ValueError("Booking is not assigned to the source truck")
-
-    # Verify one-time server-generated handover code with attempt limiting.
-    attempts = int(booking.transfer_handover_attempts or 0)
-    if attempts >= MAX_OTP_ATTEMPTS:
-        raise OtpAttemptsExceededError("Too many invalid handover code attempts")
-    if not booking.transfer_handover_code or handover_code.strip() != booking.transfer_handover_code:
-        booking.transfer_handover_attempts = attempts + 1
-        db.commit()
-        raise ProofVerificationError("Invalid handover code for load transfer")
 
     drop_stop = (
         db.query(Stop)
@@ -746,10 +796,20 @@ def transfer_booking_load(
     if not compatible(to_truck, booking, target_materials, driver, now, cfg, active_on_target):
         raise ProofVerificationError("Destination truck is not compatible with this cargo")
 
-    # Full route check on the rescue truck: onboard + assigned stops, US truck kind/dimensions, weight, volume, and deadlines.
+    # Insert BOTH COLLECT (at breakdown location) and DROP (COLLECT before DROP).
     existing_stops = get_truck_active_stops(db, to_truck.id)
-    transfer_drop_node = RouteStopNode(
+    collect_node = RouteStopNode(
         stop_id=None,
+        booking_id=booking.id,
+        type="COLLECT",
+        lat=float(breakdown_lat),
+        lng=float(breakdown_lng),
+        weight_kg=booking.weight_kg,
+        volume_m3=booking.volume_m3,
+        service_time_min=15,
+    )
+    transfer_drop_node = RouteStopNode(
+        stop_id=drop_stop.id,
         booking_id=booking.id,
         type="DROP",
         lat=drop_stop.lat,
@@ -759,23 +819,36 @@ def transfer_booking_load(
         deliver_by=drop_stop.deliver_by or booking.deliver_by,
         service_time_min=drop_stop.service_time_min,
     )
-    orig_load_kg, orig_load_m3 = to_truck.load_kg, to_truck.load_m3
-    to_truck.load_kg = float(orig_load_kg or 0.0) + float(booking.weight_kg)
-    to_truck.load_m3 = float(orig_load_m3 or 0.0) + float(booking.volume_m3)
+    old_km = route_km(float(to_truck.current_lat), float(to_truck.current_lng), existing_stops) if existing_stops else 0.0
     feasible_route = None
-    try:
-        for idx in range(len(existing_stops) + 1):
-            candidate = existing_stops[:idx] + [transfer_drop_node] + existing_stops[idx:]
-            if check_route(to_truck, candidate, now, cfg.avg_speed_kmh):
-                if us_capacity_check(db, to_truck, candidate, extra_onboard=[booking])[0]:
-                    feasible_route = candidate
-                    break
-    finally:
-        to_truck.load_kg, to_truck.load_m3 = orig_load_kg, orig_load_m3
+    last = len(existing_stops)
+    for i in range(last + 1):
+        for j in range(i, last + 1):
+            candidate = (
+                existing_stops[:i]
+                + [collect_node]
+                + existing_stops[i:j]
+                + [transfer_drop_node]
+                + existing_stops[j:]
+            )
+            if not check_route(to_truck, candidate, now, cfg.avg_speed_kmh):
+                continue
+            if not us_capacity_check(db, to_truck, candidate)[0]:
+                continue
+            if existing_stops:
+                extra_km = max(0.0, route_km(float(to_truck.current_lat), float(to_truck.current_lng), candidate) - old_km)
+                if extra_km > cfg.max_detour_km:
+                    continue
+            else:
+                if distance_km(float(to_truck.current_lat), float(to_truck.current_lng), float(breakdown_lat), float(breakdown_lng)) > cfg.max_empty_pickup_km:
+                    continue
+            feasible_route = candidate
+            break
+        if feasible_route is not None:
+            break
     if feasible_route is None:
-        raise ProofVerificationError("Destination truck cannot fit this cargo or meet its delivery deadline")
+        raise ProofVerificationError("Destination truck cannot reach breakdown, fit cargo, or meet its delivery deadline")
 
-    old_trip = db.query(Trip).filter_by(id=drop_stop.trip_id).first()
     new_trip = db.query(Trip).filter(Trip.truck_id == to_truck.id, Trip.status == "ACTIVE").first()
     if new_trip is None:
         new_trip = Trip(truck_id=to_truck.id, driver_id=driver.id if driver else None, status="ACTIVE", started_at=now)
@@ -786,52 +859,46 @@ def transfer_booking_load(
     existing_by_id = {
         s.id: s for s in db.query(Stop).filter(Stop.trip_id == new_trip.id, Stop.status != "DONE").all()
     }
+    collect_stop = Stop(
+        trip_id=new_trip.id,
+        booking_id=booking.id,
+        type="COLLECT",
+        lat=float(breakdown_lat),
+        lng=float(breakdown_lng),
+        seq=done_count + 1,
+        status="PENDING",
+        weight_kg=booking.weight_kg,
+        volume_m3=booking.volume_m3,
+        service_time_min=15,
+    )
+    db.add(collect_stop)
+    db.flush()
     drop_stop.trip_id = new_trip.id
     drop_stop.status = "PENDING"
-    drop_stop.proof_photo = handover_photo_url.strip()
+    existing_by_id[drop_stop.id] = drop_stop
 
     saved_stops: list[Stop] = []
     for seq_num, node in enumerate(feasible_route, start=done_count + 1):
-        stop_obj = drop_stop if node.stop_id is None else existing_by_id.get(node.stop_id)
+        stop_obj = collect_stop if node.type == "COLLECT" and node.stop_id is None else existing_by_id.get(node.stop_id)
         if stop_obj is None:
             continue
         stop_obj.trip_id = new_trip.id
         stop_obj.seq = seq_num
         saved_stops.append(stop_obj)
 
-    from_truck.load_kg = max(0.0, float(from_truck.load_kg or 0.0) - float(booking.weight_kg))
-    from_truck.load_m3 = max(0.0, float(from_truck.load_m3 or 0.0) - float(booking.volume_m3))
-    to_truck.load_kg = float(to_truck.load_kg or 0.0) + float(booking.weight_kg)
-    to_truck.load_m3 = float(to_truck.load_m3 or 0.0) + float(booking.volume_m3)
-    to_truck.status = "ON_TRIP"
     to_truck.version += 1
-
-    booking.truck_id = to_truck.id
-    booking.transfer_handover_photo = handover_photo_url.strip()
-    booking.transfer_handover_code = None
-    booking.transfer_handover_attempts = 0
-    booking.notes = f"Transferred from truck {from_truck.reg_no} to {to_truck.reg_no}"
-    assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
-    if assignment:
-        assignment.truck_id = to_truck.id
-
     db.flush()
     _recalculate_etas(to_truck, saved_stops, now, cfg.avg_speed_kmh)
-    if old_trip:
-        remaining = db.query(Stop).filter(
-            Stop.trip_id == old_trip.id, Stop.status.in_(["PENDING", "ARRIVED"])
-        ).count()
-        if remaining == 0:
-            old_trip.status = "COMPLETED"
-            old_trip.ended_at = now
-    from_truck.version += 1
     db.commit()
 
     return {
+        "status": "COLLECT_SCHEDULED",
         "booking_id": booking.id,
         "from_truck_id": from_truck.id,
         "to_truck_id": to_truck.id,
         "to_trip_id": new_trip.id,
+        "collect_stop_id": collect_stop.id,
+        "drop_stop_id": drop_stop.id,
         "from_truck_status": from_truck.status,
         "to_truck_status": to_truck.status,
     }

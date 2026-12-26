@@ -385,19 +385,28 @@ def test_9_load_transfer_and_repaired_truck_with_goods_stays_on_trip():
     assert r_rep.status_code == 200
     assert r_rep.json()["status"] == "ON_TRIP"
 
-    # Transfer is allowed only from a BREAKDOWN truck with handover photo + server-generated code
+    # Transfer schedules COLLECT stop on rescue truck; completing COLLECT with code + photo moves the load
     db = TestingSession()
     db.get(Truck, t1_id).status = "BREAKDOWN"
-    db.get(Booking, b_id).transfer_handover_code = "556677"
+    b_obj = db.get(Booking, b_id)
+    b_obj.transfer_handover_code = "556677"
+    b_obj.transfer_from_truck_id = t1_id
+    b_obj.transfer_to_truck_id = t2_id
+    b_obj.transfer_code_expires_at = _utc_now() + timedelta(minutes=10)
     db.commit()
     db.close()
     r_tr = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
         "booking_id": b_id,
         "to_truck_id": t2_id,
-        "handover_photo_url": "s3://handover.jpg",
-        "handover_code": "556677",
     })
     assert r_tr.status_code == 200
+    assert r_tr.json()["status"] == "COLLECT_SCHEDULED"
+    collect_id = r_tr.json()["collect_stop_id"]
+    r_collect = client.post(f"/api/v1/shared/stops/{collect_id}/complete", json={
+        "otp": "556677",
+        "photo_url": "s3://handover.jpg",
+    })
+    assert r_collect.status_code == 200
     db = TestingSession()
     assert db.get(Truck, t1_id).status == "BREAKDOWN"
     assert db.get(Truck, t1_id).load_kg == 0

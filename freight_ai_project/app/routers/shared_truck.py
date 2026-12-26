@@ -743,6 +743,11 @@ class TransferCodeRequest(BaseModel):
     to_truck_id: str
 
 
+HANDOVER_CODE_COOLDOWN_SECONDS = 60
+HANDOVER_CODE_HOURLY_LIMIT = 5
+HANDOVER_CODE_TTL_MINUTES = 10
+
+
 @router.post("/trucks/{truck_id}/transfer/request-code", dependencies=[Depends(_require_broker)])
 def request_transfer_handover_code_route(
     truck_id: str,
@@ -757,6 +762,14 @@ def request_transfer_handover_code_route(
     booking = db.query(Booking).filter_by(id=payload.booking_id).first()
     if booking is None or booking.truck_id != from_truck.id:
         raise HTTPException(404, "Booking not found on the source truck")
+    now = datetime.utcnow()
+    if booking.transfer_code_sent_at and (now - booking.transfer_code_sent_at).total_seconds() < HANDOVER_CODE_COOLDOWN_SECONDS:
+        raise HTTPException(429, "Handover code cooldown active; wait 60 seconds before requesting a new code")
+    if booking.transfer_code_window_start is None or (now - booking.transfer_code_window_start).total_seconds() >= 3600:
+        booking.transfer_code_window_start = now
+        booking.transfer_code_hourly_count = 0
+    if int(booking.transfer_code_hourly_count or 0) >= HANDOVER_CODE_HOURLY_LIMIT:
+        raise HTTPException(429, "Hourly limit reached for transfer handover codes")
     driver = db.query(Driver).filter_by(truck_id=to_truck.id).first()
     customer = db.query(SharedCustomer).filter_by(id=booking.customer_id).first()
     phone = driver.phone if driver and driver.phone else (customer.phone if customer else "")
@@ -764,7 +777,12 @@ def request_transfer_handover_code_route(
         raise HTTPException(422, "No recipient phone available for handover code")
     code = _otp()
     booking.transfer_handover_code = code
-    booking.transfer_handover_attempts = 0
+    booking.transfer_from_truck_id = from_truck.id
+    booking.transfer_to_truck_id = to_truck.id
+    booking.transfer_code_expires_at = now + timedelta(minutes=HANDOVER_CODE_TTL_MINUTES)
+    booking.transfer_code_sent_at = now
+    booking.transfer_code_hourly_count = int(booking.transfer_code_hourly_count or 0) + 1
+    # Intentionally do NOT reset transfer_handover_attempts so new codes never allow unlimited guessing.
     db.commit()
     sent = send_transfer_handover_otp(phone, code)
     return {"booking_id": booking.id, "from_truck_id": from_truck.id, "to_truck_id": to_truck.id, "sent": sent}

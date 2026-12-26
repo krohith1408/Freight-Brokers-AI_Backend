@@ -184,24 +184,24 @@ def test_3_transfer_only_from_breakdown_and_requires_handover_proof():
     })
     assert r_not_brk.status_code == 422
 
-    # Set BREAKDOWN, then reject transfer without handover photo or code
+    # Set BREAKDOWN, schedule COLLECT, then require photo + code when completing COLLECT
     db = TestingSession()
     db.get(Truck, t1_id).status = "BREAKDOWN"
-    db.get(Booking, b_id).transfer_handover_code = "778899"
+    b_obj = db.get(Booking, b_id)
+    b_obj.transfer_handover_code = "778899"
+    b_obj.transfer_from_truck_id = t1_id
+    b_obj.transfer_to_truck_id = t2_id
+    b_obj.transfer_code_expires_at = _utc_now() + timedelta(minutes=10)
     db.commit()
     db.close()
 
-    r_no_proof = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
-        "booking_id": b_id, "to_truck_id": t2_id,
-    })
-    assert r_no_proof.status_code == 422
-
-    # With handover_photo_url AND server-generated handover_code -> succeeds
     r_ok = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
         "booking_id": b_id, "to_truck_id": t2_id,
-        "handover_photo_url": "s3://handover.jpg", "handover_code": "778899",
     })
     assert r_ok.status_code == 200
+    collect_id = r_ok.json()["collect_stop_id"]
+    assert client.post(f"/api/v1/shared/stops/{collect_id}/complete", json={"otp": "778899", "photo_url": ""}).status_code == 422
+    assert client.post(f"/api/v1/shared/stops/{collect_id}/complete", json={"otp": "778899", "photo_url": "s3://handover.jpg"}).status_code == 200
 
 
 def test_4_offer_expiry_interval_is_a_few_seconds():

@@ -105,10 +105,14 @@ def test_1_transfer_saves_feasible_route_order_and_renumbers_stops():
     db.add_all([stop_near, stop_far])
     db.commit()
 
-    transfer_booking_load(db, t1.id, b_near.id, t2.id, handover_photo_url="s3://h.jpg", handover_code="112233", now=now)
+    transfer_booking_load(db, t1.id, b_near.id, t2.id, now=now)
 
     ordered = db.query(Stop).filter(Stop.trip_id == trip2.id).order_by(Stop.seq.asc()).all()
-    assert [(s.booking_id, s.seq) for s in ordered] == [(b_near.id, 1), (b_far.id, 2)]
+    assert [(s.booking_id, s.type, s.seq) for s in ordered] == [
+        (b_near.id, "COLLECT", 1),
+        (b_near.id, "DROP", 2),
+        (b_far.id, "DROP", 3),
+    ]
     db.close()
 
 
@@ -232,32 +236,36 @@ def test_4_server_generated_handover_code_attempt_limit_and_photo_proof():
     assert len(sent_codes) == 1
     code = sent_codes[0][1]
 
+    # Schedule transfer onto t2 (adds COLLECT before DROP)
+    r_sched = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
+        "booking_id": b_id, "to_truck_id": t2_id,
+    })
+    assert r_sched.status_code == 200
+    collect_id = r_sched.json()["collect_stop_id"]
+
     # Wrong code 5 times -> 422, then 6th attempt even with right code -> 429
     for _ in range(5):
-        r_bad = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
-            "booking_id": b_id, "to_truck_id": t2_id,
-            "handover_photo_url": "s3://proof.jpg", "handover_code": "wrong",
+        r_bad = client.post(f"/api/v1/shared/stops/{collect_id}/complete", json={
+            "otp": "wrong", "photo_url": "s3://proof.jpg",
         })
         assert r_bad.status_code == 422
-    r_lock = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
-        "booking_id": b_id, "to_truck_id": t2_id,
-        "handover_photo_url": "s3://proof.jpg", "handover_code": code,
+    r_lock = client.post(f"/api/v1/shared/stops/{collect_id}/complete", json={
+        "otp": code, "photo_url": "s3://proof.jpg",
     })
     assert r_lock.status_code == 429
 
-    # Issue fresh code, transfer with photo + right code succeeds, stores photo, consumes code once
+    # New code does NOT reset attempts (still locked out)
     sent_codes.clear()
+    db = TestingSession()
+    b_obj = db.get(Booking, b_id)
+    b_obj.transfer_code_sent_at = _utc_now() - timedelta(seconds=120)
+    db.commit()
+    db.close()
     with patch("app.routers.shared_truck.send_transfer_handover_otp", side_effect=lambda phone, code: sent_codes.append((phone, code)) or True):
         assert client.post(f"/api/v1/shared/trucks/{t1_id}/transfer/request-code", json={
             "booking_id": b_id, "to_truck_id": t2_id,
         }).status_code == 200
-    r_ok = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
-        "booking_id": b_id, "to_truck_id": t2_id,
-        "handover_photo_url": "s3://handover-proof.jpg", "handover_code": sent_codes[0][1],
+    r_still_locked = client.post(f"/api/v1/shared/stops/{collect_id}/complete", json={
+        "otp": sent_codes[0][1], "photo_url": "s3://handover-proof.jpg",
     })
-    assert r_ok.status_code == 200
-    db = TestingSession()
-    b_after = db.get(Booking, b_id)
-    assert b_after.transfer_handover_photo == "s3://handover-proof.jpg"
-    assert b_after.transfer_handover_code is None
-    db.close()
+    assert r_still_locked.status_code == 429

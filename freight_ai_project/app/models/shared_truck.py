@@ -94,6 +94,9 @@ class Truck(Base):
     current_lat = Column(Float, nullable=True)
     current_lng = Column(Float, nullable=True)
     last_gps_at = Column(DateTime, nullable=True)
+    breakdown_lat = Column(Float, nullable=True)
+    breakdown_lng = Column(Float, nullable=True)
+    breakdown_at = Column(DateTime, nullable=True)
     documents_valid = Column(Boolean, default=True, nullable=False)
     status = Column(String(32), default="IDLE", nullable=False, index=True)  # OFFLINE, IDLE, ON_TRIP, BREAKDOWN
     lifecycle_status = Column(String(32), default="ONBOARDING", nullable=False, index=True)  # ONBOARDING, READY_TO_LOAD, UNDER_REPAIR, REPAIRED
@@ -190,6 +193,12 @@ class Booking(Base):
     transfer_handover_code = Column(String(16), nullable=True)
     transfer_handover_attempts = Column(Integer, default=0, server_default=text("0"), nullable=False)
     transfer_handover_photo = Column(String(512), nullable=True)
+    transfer_from_truck_id = Column(String(36), nullable=True)
+    transfer_to_truck_id = Column(String(36), nullable=True)
+    transfer_code_expires_at = Column(DateTime, nullable=True)
+    transfer_code_sent_at = Column(DateTime, nullable=True)
+    transfer_code_window_start = Column(DateTime, nullable=True)
+    transfer_code_hourly_count = Column(Integer, default=0, server_default=text("0"), nullable=False)
     actual_weight_kg = Column(Float, nullable=True)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

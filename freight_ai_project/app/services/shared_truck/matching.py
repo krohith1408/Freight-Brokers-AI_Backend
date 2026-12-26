@@ -128,8 +128,8 @@ def us_capacity_check(
 
     onboard = [loads[booking_id] for booking_id in onboard_ids if booking_id in loads]
     translated = [
-        (node.type, loads[node.booking_id])
-        for node in route if node.type in {"PICKUP", "DROP"} and node.booking_id in loads
+        ("PICKUP" if node.type == "COLLECT" else node.type, loads[node.booking_id])
+        for node in route if node.type in {"PICKUP", "COLLECT", "DROP"} and node.booking_id in loads
     ]
     return check_us_route(capacity, translated, onboard)
 
@@ -274,8 +274,8 @@ def check_route(
     t = now
     for s in route:
         t += travel_timedelta(pos_lat, pos_lng, s.lat, s.lng, avg_speed_kmh)
-        if s.type == "PICKUP":
-            if check_deadlines and s.ready_at and t < s.ready_at:
+        if s.type in {"PICKUP", "COLLECT"}:
+            if check_deadlines and s.type == "PICKUP" and s.ready_at and t < s.ready_at:
                 t = s.ready_at
             weight += float(s.weight_kg or 0.0)
             volume += float(s.volume_m3 or 0.0)
