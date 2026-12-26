@@ -114,6 +114,97 @@ def test_compatibility_gps_age_and_material_rules():
     db.close()
 
 
+def test_dedicated_booking_cannot_share_and_blocks_future_shared_booking():
+    db = TestingSession()
+    cfg = get_settings(db)
+    now = datetime.utcnow()
+    truck = Truck(
+        id="t-dedicated", reg_no="KA-DED-1", body_type="DRY_VAN",
+        max_weight_kg=10000.0, max_volume_m3=40.0, cost_per_km=20.0,
+        current_lat=12.97, current_lng=77.59, last_gps_at=now,
+        documents_valid=True, status="ON_TRIP",
+    )
+    dedicated = Booking(
+        id="b-dedicated", customer_id="c1", pickup_lat=12.97, pickup_lng=77.59,
+        drop_lat=12.98, drop_lng=77.62, weight_kg=1000.0, volume_m3=2.0,
+        material_type="GENERAL", price=1000.0, ready_at=now,
+        deliver_by=now + timedelta(hours=3), allow_sharing=False,
+    )
+    shared = Booking(
+        id="b-shared", customer_id="c2", pickup_lat=12.97, pickup_lng=77.59,
+        drop_lat=12.98, drop_lng=77.62, weight_kg=1000.0, volume_m3=2.0,
+        material_type="GENERAL", price=1000.0, ready_at=now,
+        deliver_by=now + timedelta(hours=3), allow_sharing=True,
+    )
+    assert compatible(truck, dedicated, [], None, now, cfg, []) is True
+    assert compatible(truck, shared, ["GENERAL"], None, now, cfg, [dedicated]) is False
+    assert compatible(truck, dedicated, ["GENERAL"], None, now, cfg, [shared]) is False
+    db.close()
+
+
+def test_delivered_booking_cannot_be_cancelled_twice():
+    db = TestingSession()
+    customer = SharedCustomer(name="Delivered customer", phone="999")
+    db.add(customer)
+    db.flush()
+    booking = Booking(
+        id="delivered-cancel", customer_id=customer.id, pickup_lat=12.97,
+        pickup_lng=77.59, drop_lat=12.98, drop_lng=77.62, weight_kg=100,
+        volume_m3=1, material_type="GENERAL", price=100,
+        ready_at=datetime.utcnow(), deliver_by=datetime.utcnow() + timedelta(hours=1),
+        status="DELIVERED",
+    )
+    db.add(booking)
+    db.commit()
+    with pytest.raises(ValueError, match="Delivered"):
+        cancel_booking(db, booking.id)
+    db.close()
+
+
+def test_breakdown_removes_unpicked_stops_but_preserves_loaded_cargo_drop():
+    db = TestingSession()
+    now = datetime.utcnow()
+    truck = Truck(
+        id="break-truck", reg_no="BREAK-1", body_type="DRY_VAN",
+        max_weight_kg=10000, max_volume_m3=40, cost_per_km=1,
+        current_lat=12.97, current_lng=77.59, last_gps_at=now,
+        documents_valid=True, status="ON_TRIP",
+    )
+    customer = SharedCustomer(name="Breakdown customer", phone="999")
+    db.add_all([truck, customer])
+    db.flush()
+    trip = Trip(truck_id=truck.id, status="ACTIVE")
+    db.add(trip)
+    db.flush()
+    waiting = Booking(
+        id="unpicked", customer_id=customer.id, pickup_lat=12.97, pickup_lng=77.59,
+        drop_lat=12.98, drop_lng=77.62, weight_kg=100, volume_m3=1,
+        material_type="GENERAL", price=100, ready_at=now,
+        deliver_by=now + timedelta(hours=2), status="ASSIGNED", truck_id=truck.id,
+    )
+    loaded = Booking(
+        id="loaded", customer_id=customer.id, pickup_lat=12.97, pickup_lng=77.59,
+        drop_lat=12.98, drop_lng=77.62, weight_kg=100, volume_m3=1,
+        material_type="GENERAL", price=100, ready_at=now,
+        deliver_by=now + timedelta(hours=2), status="PICKED_UP", truck_id=truck.id,
+    )
+    db.add_all([waiting, loaded])
+    db.flush()
+    db.add_all([
+        Stop(trip_id=trip.id, booking_id=waiting.id, type="PICKUP", lat=12.97, lng=77.59, seq=1),
+        Stop(trip_id=trip.id, booking_id=waiting.id, type="DROP", lat=12.98, lng=77.62, seq=2),
+        Stop(trip_id=trip.id, booking_id=loaded.id, type="DROP", lat=12.98, lng=77.62, seq=3),
+    ])
+    db.commit()
+    report_breakdown(db, truck.id, now)
+    db.refresh(waiting)
+    remaining = db.query(Stop).filter(Stop.trip_id == trip.id, Stop.status.in_(["PENDING", "ARRIVED"])).all()
+    assert waiting.status == "WAITING"
+    assert waiting.truck_id is None
+    assert [(stop.booking_id, stop.type) for stop in remaining] == [(loaded.id, "DROP")]
+    db.close()
+
+
 def test_full_api_flow_match_accept_gps_arrived_otp_complete_and_waiting_recommend():
     now = datetime.utcnow()
     # Seed via API
@@ -176,6 +267,14 @@ def test_full_api_flow_match_accept_gps_arrived_otp_complete_and_waiting_recomme
     assert comp1.status_code == 200
     comp_idem = client.post(f"/api/v1/shared/stops/{pick_id}/complete", json={"otp": pickup_otp, "photo_url": "s3://pick.jpg"})
     assert comp_idem.json()["idempotent"] is True
+
+    # Complete any earlier stop on the route before Customer 2's drop stop
+    db = TestingSession()
+    earlier = db.query(Stop).filter(Stop.trip_id == pick_stop.trip_id, Stop.seq < drop_stop.seq, Stop.status != "DONE").order_by(Stop.seq.asc()).all()
+    earlier_pairs = [(s.id, db.query(Booking).filter_by(id=s.booking_id).first().drop_otp if s.type == "DROP" else db.query(Booking).filter_by(id=s.booking_id).first().pickup_otp) for s in earlier]
+    db.close()
+    for es_id, es_otp in earlier_pairs:
+        assert client.post(f"/api/v1/shared/stops/{es_id}/complete", json={"otp": es_otp, "photo_url": "s3://prior.jpg"}).status_code == 200
 
     # Valid drop OTP + photo completes delivery
     comp2 = client.post(f"/api/v1/shared/stops/{drop_id}/complete", json={"otp": drop_otp, "photo_url": "s3://drop.jpg"})

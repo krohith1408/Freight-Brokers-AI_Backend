@@ -11,7 +11,7 @@ from sqlalchemy.pool import StaticPool
 from app.database import Base, get_db
 from app.config import settings
 from app.main import app
-from app.models.shared_truck import Booking, Driver, SharedCustomer, Stop, Trip, Truck
+from app.models.shared_truck import Booking, Driver, Offer, SharedCustomer, Stop, Trip, Truck
 
 engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
 Session = sessionmaker(bind=engine, autoflush=False)
@@ -129,9 +129,14 @@ def test_s07_second_truck_offered_after_rejection():
 
 
 def test_s08_expired_offer_cannot_be_accepted():
-    client.patch(f"{API}/settings", json={"offer_expiry_seconds": -1})
+    # Negative settings must be rejected by input validation
+    assert client.patch(f"{API}/settings", json={"offer_expiry_seconds": -1}).status_code == 422
     truck()
     m = match(book("A", BLR, MYSURU))
+    with Session() as db:
+        off = db.get(Offer, m["offer_id"])
+        off.expires_at = datetime.utcnow() - timedelta(seconds=10)
+        db.commit()
     assert client.post(f"{API}/offers/{m['offer_id']}/accept").status_code == 409
 
 

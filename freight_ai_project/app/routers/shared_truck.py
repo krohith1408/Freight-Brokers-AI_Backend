@@ -1,5 +1,5 @@
 """Shared Truck Freight APIs (PDF Section 10 + Settings, Simulator Seed, & Recommendations)."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -13,11 +13,21 @@ from app.models.shared_truck import (
     Stop, Trip, Truck, TruckCustomerAssignment, TruckDriverAssignment, TruckType
 )
 from app.auth import authenticate_dependency
-from app.services.shared_truck.matching import get_settings
+from math import isfinite
+from app.services.shared_truck.matching import calculate_booking_price, get_settings
+from app.services.shared_truck.us_truck_capacity import (
+    CATALOG,
+    cuft_to_m3,
+    cuin_to_m3,
+    gallons_to_m3,
+    kg_to_lb,
+    lb_to_kg,
+)
 from app.services.shared_truck.notifications import send_customer_delivery_otp, send_customer_pickup_otp
 from app.services.shared_truck.operations import (
     OfferExpiredError,
     OfferStaleError,
+    OtpAttemptsExceededError,
     ProofVerificationError,
     accept_offer,
     cancel_booking,
@@ -96,21 +106,59 @@ def _check_driver_assigned_to_truck(db: Session, truck_id: str, identity: dict) 
     return driver
 
 
+def _truck_capacity_needs_review(values: dict) -> bool:
+    code = (values.get("truck_type_code") or "").strip().upper()
+    if not code:
+        return False
+    spec = CATALOG.get(code)
+    if spec is None or not values.get("measured_payload_lb"):
+        return True
+    if spec.kind in {"BOX", "DECK"} and not all(
+        values.get(key) for key in ("measured_length_in", "measured_width_in", "measured_height_in")
+    ):
+        return True
+    if spec.kind == "BOX" and not all(values.get(key) for key in ("measured_door_width_in", "measured_door_height_in")):
+        return True
+    if spec.kind == "TANK" and not values.get("tank_compartments_gal"):
+        return True
+    if spec.kind == "BULK" and not values.get("measured_bulk_cuft"):
+        return True
+    return False
+
+
 class TruckCreate(BaseModel):
     reg_no: str
     logistics_company_id: Optional[str] = None
     truck_type_id: Optional[str] = None
+    truck_type_code: Optional[str] = None
+    measured_payload_lb: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_length_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_width_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_height_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_door_width_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_door_height_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_bulk_cuft: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    tank_compartments_gal: Optional[list[float]] = None
+    last_product: Optional[str] = None
+    cleaning_recorded: bool = False
     body_type: str = "DRY_VAN"
-    max_weight_kg: float
-    max_volume_m3: float
-    cost_per_km: float = 25.0
-    load_kg: float = 0.0
-    load_m3: float = 0.0
-    current_lat: Optional[float] = None
-    current_lng: Optional[float] = None
+    max_weight_kg: float = Field(gt=0, allow_inf_nan=False)
+    max_volume_m3: float = Field(gt=0, allow_inf_nan=False)
+    cost_per_km: float = Field(default=25.0, ge=0, allow_inf_nan=False)
+    load_kg: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    load_m3: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    current_lat: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
+    current_lng: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
     documents_valid: bool = True
     status: str = "IDLE"
     lifecycle_status: str = Field(default="ONBOARDING", pattern="^(ONBOARDING|READY_TO_LOAD|UNDER_REPAIR|REPAIRED)$")
+
+    @model_validator(mode="after")
+    def validate_compartments(self):
+        if self.tank_compartments_gal is not None:
+            if not self.tank_compartments_gal or any(not isfinite(g) or g <= 0 for g in self.tank_compartments_gal):
+                raise ValueError("tank_compartments_gal values must be positive finite numbers")
+        return self
 
 
 class LogisticsCompanyCreate(BaseModel):
@@ -141,6 +189,38 @@ class TruckLifecycleUpdate(BaseModel):
     lifecycle_status: str = Field(pattern="^(ONBOARDING|READY_TO_LOAD|UNDER_REPAIR|REPAIRED)$")
 
 
+class TruckCapacityUpdate(BaseModel):
+    truck_type_code: str
+    measured_payload_lb: float = Field(gt=0, allow_inf_nan=False)
+    measured_length_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_width_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_height_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_door_width_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_door_height_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    measured_bulk_cuft: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    tank_compartments_gal: Optional[list[float]] = None
+    last_product: Optional[str] = None
+    cleaning_recorded: bool = False
+
+    @model_validator(mode="after")
+    def has_required_measurements(self):
+        if self.tank_compartments_gal is not None:
+            if not self.tank_compartments_gal or any(not isfinite(g) or g <= 0 for g in self.tank_compartments_gal):
+                raise ValueError("tank_compartments_gal values must be positive finite numbers")
+        kind = CATALOG.get(self.truck_type_code.upper())
+        if kind is None:
+            return self
+        if kind.kind in {"BOX", "DECK"} and not all((self.measured_length_in, self.measured_width_in, self.measured_height_in)):
+            raise ValueError("Measured length, width and height are required")
+        if kind.kind == "BOX" and not all((self.measured_door_width_in, self.measured_door_height_in)):
+            raise ValueError("Measured door width and height are required")
+        if kind.kind == "TANK" and not self.tank_compartments_gal:
+            raise ValueError("Measured tank compartments are required")
+        if kind.kind == "BULK" and not self.measured_bulk_cuft:
+            raise ValueError("Measured bulk capacity is required")
+        return self
+
+
 class TruckDriverAssignRequest(BaseModel):
     driver_id: str
 
@@ -162,14 +242,14 @@ class CustomerCreate(BaseModel):
 
 
 class SettingsUpdate(BaseModel):
-    max_detour_km: Optional[float] = None
-    max_empty_pickup_km: Optional[float] = None
-    offer_expiry_seconds: Optional[int] = None
-    gps_max_age_seconds: Optional[int] = None
-    arrival_radius_meters: Optional[float] = None
-    search_radius_km: Optional[float] = None
-    wait_bonus_per_hour: Optional[float] = None
-    avg_speed_kmh: Optional[float] = None
+    max_detour_km: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    max_empty_pickup_km: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    offer_expiry_seconds: Optional[int] = Field(default=None, gt=0)
+    gps_max_age_seconds: Optional[int] = Field(default=None, gt=0)
+    arrival_radius_meters: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    search_radius_km: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    wait_bonus_per_hour: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    avg_speed_kmh: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class BookingCreate(BaseModel):
@@ -178,37 +258,76 @@ class BookingCreate(BaseModel):
     pickup_lng: float = Field(ge=-180, le=180, allow_inf_nan=False)
     drop_lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
     drop_lng: float = Field(ge=-180, le=180, allow_inf_nan=False)
-    weight_kg: float = Field(gt=0, allow_inf_nan=False)
-    volume_m3: float = Field(gt=0, allow_inf_nan=False)
+    weight_kg: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    weight_lb: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    volume_m3: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    cargo_kind: Optional[str] = Field(default=None, pattern="^(BOX|DECK|TANK|BULK)$")
+    pieces: Optional[int] = Field(default=None, gt=0)
+    piece_length_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    piece_width_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    piece_height_in: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    stackable: bool = False
+    gallons: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    bulk_cuft: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    product: Optional[str] = None
     material_type: str = "GENERAL"
-    price: float = Field(gt=0, allow_inf_nan=False)
+    allow_sharing: bool = True
+    price: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     ready_at: datetime
     deliver_by: datetime
 
     @model_validator(mode="after")
     def delivery_after_ready(self):
+        if self.ready_at.tzinfo is not None:
+            self.ready_at = self.ready_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if self.deliver_by.tzinfo is not None:
+            self.deliver_by = self.deliver_by.astimezone(timezone.utc).replace(tzinfo=None)
         if self.deliver_by <= self.ready_at:
             raise ValueError("deliver_by must be after ready_at")
+        if self.weight_kg is None:
+            if self.weight_lb is None:
+                raise ValueError("weight_kg or weight_lb is required")
+            self.weight_kg = lb_to_kg(self.weight_lb)
+        if self.weight_lb is None:
+            self.weight_lb = kg_to_lb(self.weight_kg)
+        if self.cargo_kind in {"BOX", "DECK"} and not all((self.pieces, self.piece_length_in, self.piece_width_in, self.piece_height_in)):
+            raise ValueError("BOX and DECK cargo requires pieces and all piece dimensions in inches")
+        if self.cargo_kind == "TANK" and (self.gallons is None or not self.product):
+            raise ValueError("TANK cargo requires gallons and product")
+        if self.cargo_kind == "BULK" and (self.bulk_cuft is None or not self.product):
+            raise ValueError("BULK cargo requires cubic feet and product")
+        if self.volume_m3 is None:
+            if self.cargo_kind in {"BOX", "DECK"}:
+                self.volume_m3 = cuin_to_m3(
+                    self.pieces * self.piece_length_in * self.piece_width_in * self.piece_height_in
+                )
+            elif self.gallons is not None:
+                self.volume_m3 = gallons_to_m3(self.gallons)
+            elif self.bulk_cuft is not None:
+                self.volume_m3 = cuft_to_m3(self.bulk_cuft)
+            else:
+                raise ValueError("volume_m3 or cargo dimensions/volume are required")
         return self
 
 
 class TripCreate(BaseModel):
     truck_id: str
     driver_id: Optional[str] = None
-    end_lat: float
-    end_lng: float
+    end_lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    end_lng: float = Field(ge=-180, le=180, allow_inf_nan=False)
 
 
 class LocationUpdate(BaseModel):
-    lat: float
-    lng: float
-    speed: float = 0.0
+    lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    lng: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    speed: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
 class StopCompleteRequest(BaseModel):
     otp: str
     photo_url: str
-    actual_weight_kg: Optional[float] = None
+    actual_weight_kg: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    actual_measurements: Optional[dict] = None
 
 
 @router.get("/settings", dependencies=[Depends(require_role("ADMIN", "BROKER", "VIEWER"))])
@@ -280,11 +399,31 @@ def create_truck(payload: TruckCreate, db: Session = Depends(get_db), identity: 
         raise HTTPException(403, "A broker-owned logistics company is required")
     if payload.truck_type_id and not db.query(TruckType).filter_by(id=payload.truck_type_id, is_active=True).first():
         raise HTTPException(404, "Active truck type not found")
+    truck_values = payload.model_dump()
+    truck_values["capacity_review_required"] = _truck_capacity_needs_review(truck_values)
     truck = Truck(
-        **payload.model_dump(),
+        **truck_values,
         last_gps_at=datetime.utcnow() if payload.current_lat is not None else None,
     )
     db.add(truck)
+    db.commit()
+    db.refresh(truck)
+    return truck
+
+
+@router.patch("/trucks/{truck_id}/capacity", dependencies=[Depends(_require_broker)])
+def update_truck_capacity(truck_id: str, payload: TruckCapacityUpdate, db: Session = Depends(get_db), identity: dict = Depends(authenticate_dependency)):
+    truck = _check_truck_owner(db, truck_id, identity)
+    values = payload.model_dump()
+    truck_type_code = payload.truck_type_code.strip().upper()
+    if truck_type_code not in CATALOG:
+        truck.capacity_review_required = True
+        raise HTTPException(422, "Unknown truck type code; capacity requires review")
+    for key, value in values.items():
+        setattr(truck, key, value)
+    truck.truck_type_code = truck_type_code
+    truck.capacity_review_required = _truck_capacity_needs_review(values)
+    truck.version += 1
     db.commit()
     db.refresh(truck)
     return truck
@@ -328,11 +467,12 @@ def get_truck_detail(truck_id: str, db: Session = Depends(get_db), identity: dic
 @router.patch("/trucks/{truck_id}/lifecycle", dependencies=[Depends(_require_broker)])
 def update_truck_lifecycle(truck_id: str, payload: TruckLifecycleUpdate, db: Session = Depends(get_db), identity: dict = Depends(authenticate_dependency)):
     truck = _check_truck_owner(db, truck_id, identity)
-    truck.lifecycle_status = payload.lifecycle_status
     if payload.lifecycle_status == "UNDER_REPAIR":
-        truck.status = "BREAKDOWN"
-        truck.version += 1
-    elif payload.lifecycle_status in {"READY_TO_LOAD", "REPAIRED"} and truck.status == "BREAKDOWN":
+        report_breakdown(db, truck.id)
+        db.refresh(truck)
+        return truck
+    truck.lifecycle_status = payload.lifecycle_status
+    if payload.lifecycle_status in {"READY_TO_LOAD", "REPAIRED"} and truck.status == "BREAKDOWN":
         truck.status = "IDLE"
         truck.version += 1
     db.commit()
@@ -466,8 +606,18 @@ def list_shared_customers(db: Session = Depends(get_db), identity: dict = Depend
 
 @router.post("/bookings", status_code=201, dependencies=[Depends(_require_broker)])
 def create_booking(payload: BookingCreate, db: Session = Depends(get_db), identity: dict = Depends(authenticate_dependency)):
-    customer = _check_customer_owner(db, payload.customer_id, identity)
-    booking = Booking(**payload.model_dump(), status="NEW")
+    _check_customer_owner(db, payload.customer_id, identity)
+    booking_values = payload.model_dump()
+    booking_values["price"] = calculate_booking_price(
+        payload.pickup_lat,
+        payload.pickup_lng,
+        payload.drop_lat,
+        payload.drop_lng,
+        payload.weight_kg,
+        payload.material_type,
+    )
+    booking_values["capacity_review_required"] = payload.cargo_kind is None
+    booking = Booking(**booking_values, status="NEW")
     db.add(booking)
     db.flush()
     match_res = match_and_offer_booking(db, booking)
@@ -511,12 +661,16 @@ def cancel_booking_route(booking_id: str, db: Session = Depends(get_db), identit
     try:
         return cancel_booking(db, booking_id)
     except ValueError as exc:
-        raise HTTPException(404, str(exc)) from exc
+        msg = str(exc)
+        status_code = 409 if ("already cancelled" in msg.lower() or "delivered" in msg.lower()) else 404
+        raise HTTPException(status_code, msg) from exc
 
 
 @router.post("/trips", status_code=201, dependencies=[Depends(_require_broker)])
 def start_trip(payload: TripCreate, db: Session = Depends(get_db), identity: dict = Depends(authenticate_dependency)):
     truck = _check_truck_owner(db, payload.truck_id, identity)
+    if db.query(Trip).filter_by(truck_id=truck.id, status="ACTIVE").first():
+        raise HTTPException(409, "Truck already has an active trip")
     if payload.driver_id:
         driver = db.query(Driver).filter_by(id=payload.driver_id).first()
         if driver is None or (not _is_admin(identity) and driver.owner_user_id != identity.get("user_id")):
@@ -612,9 +766,18 @@ def complete_stop_route(stop_id: str, payload: StopCompleteRequest, db: Session 
                 raise HTTPException(403, "This stop is not assigned to the authenticated driver")
         else:
             _check_truck_owner(db, trip.truck_id, identity)
-        return complete_stop(db, stop_id, payload.otp, payload.photo_url, payload.actual_weight_kg)
+        return complete_stop(
+            db,
+            stop_id,
+            payload.otp,
+            payload.photo_url,
+            payload.actual_weight_kg,
+            payload.actual_measurements,
+        )
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except OtpAttemptsExceededError as exc:
+        raise HTTPException(429, str(exc)) from exc
     except ProofVerificationError as exc:
         raise HTTPException(422, str(exc)) from exc
 

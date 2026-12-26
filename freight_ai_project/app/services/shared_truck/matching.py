@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.models.shared_truck import (
     Booking, Driver, LogisticsCompany, Offer, SharedTruckSettings, Stop, Trip, Truck
 )
+from app.services.shared_truck.us_truck_capacity import Load, check_route as check_us_route, kg_to_lb, resolve_truck_type
 
 INCOMPATIBLE_MATERIAL_PAIRS = {
     ("FOOD", "CHEMICAL"),
@@ -39,6 +40,86 @@ class MatchResult:
     extra_km: float
     extra_time_min: float
     profit: float
+
+
+def us_capacity_check(db: Session, truck: Truck, route: Sequence[RouteStopNode]) -> tuple[bool, str]:
+    """Check a US equipment route in the catalog module's native inch/lb units."""
+    code = (truck.truck_type_code or "").strip()
+    if not code:
+        return True, "legacy metric truck"
+    capacity = resolve_truck_type(
+        code,
+        payload_lb=truck.measured_payload_lb,
+        length=truck.measured_length_in,
+        width=truck.measured_width_in,
+        height=truck.measured_height_in,
+        door_w=truck.measured_door_width_in,
+        door_h=truck.measured_door_height_in,
+        cuft=truck.measured_bulk_cuft,
+        compartments=tuple(truck.tank_compartments_gal or ()),
+        last_product=truck.last_product or "",
+        cleaning_recorded=truck.cleaning_recorded,
+    )
+    if truck.capacity_review_required or capacity.review_required:
+        return False, "truck measurements require review"
+    required_measurements = [truck.measured_payload_lb]
+    if capacity.kind in {"BOX", "DECK"}:
+        required_measurements += [truck.measured_length_in, truck.measured_width_in, truck.measured_height_in]
+        if capacity.kind == "BOX":
+            required_measurements += [truck.measured_door_width_in, truck.measured_door_height_in]
+    elif capacity.kind == "TANK":
+        required_measurements += [truck.tank_compartments_gal]
+    elif capacity.kind == "BULK":
+        required_measurements += [truck.measured_bulk_cuft]
+    if any(value is None or value == [] for value in required_measurements):
+        truck.capacity_review_required = True
+        return False, "truck measurements require review"
+
+    ids = {node.booking_id for node in route if node.booking_id}
+    bookings = {b.id: b for b in db.query(Booking).filter(Booking.id.in_(ids)).all()} if ids else {}
+    onboard_ids = {
+        b.id for b in db.query(Booking).filter(
+            Booking.truck_id == truck.id, Booking.status.in_(["PICKED_UP", "CANCELLED"])
+        ).all()
+    }
+    loads: dict[str, Load] = {}
+    for booking_id in ids | onboard_ids:
+        booking = bookings.get(booking_id)
+        if booking is None and booking_id in onboard_ids:
+            booking = db.query(Booking).filter_by(id=booking_id).first()
+        if booking is None:
+            continue
+        if booking.capacity_review_required:
+            return False, "cargo measurements require review"
+        weight_lb = float(booking.weight_lb) if booking.weight_lb is not None else kg_to_lb(booking.weight_kg)
+        if capacity.kind in {"BOX", "DECK"}:
+            if not all((booking.pieces, booking.piece_length_in, booking.piece_width_in, booking.piece_height_in)):
+                booking.capacity_review_required = True
+                return False, "piece dimensions require review"
+            loads[booking.id] = Load(
+                booking.id, weight_lb, qty=booking.pieces,
+                length=booking.piece_length_in, width=booking.piece_width_in,
+                height=booking.piece_height_in, stackable=booking.stackable,
+            )
+        elif capacity.kind == "TANK":
+            if not booking.gallons or not booking.product:
+                booking.capacity_review_required = True
+                return False, "tank gallons and product require review"
+            loads[booking.id] = Load(booking.id, weight_lb, gallons=booking.gallons, product=booking.product)
+        elif capacity.kind == "BULK":
+            if not booking.bulk_cuft or not booking.product:
+                booking.capacity_review_required = True
+                return False, "bulk cubic feet and product require review"
+            loads[booking.id] = Load(booking.id, weight_lb, cuft=booking.bulk_cuft, product=booking.product)
+        else:
+            return False, "truck type is not valid for shared loads"
+
+    onboard = [loads[booking_id] for booking_id in onboard_ids if booking_id in loads]
+    translated = [
+        (node.type, loads[node.booking_id])
+        for node in route if node.type in {"PICKUP", "DROP"} and node.booking_id in loads
+    ]
+    return check_us_route(capacity, translated, onboard)
 
 
 def get_settings(db: Session) -> SharedTruckSettings:
@@ -124,6 +205,7 @@ def compatible(
     driver: Driver | None,
     now: datetime,
     cfg: SharedTruckSettings,
+    active_bookings: Iterable[Booking] = (),
 ) -> bool:
     """PDF Section 4: Status, documents, GPS freshness (<5m), body & cargo compatibility, and single-load limits."""
     if truck.status not in {"IDLE", "ON_TRIP"}:
@@ -140,6 +222,12 @@ def compatible(
     if truck.current_lat is None or truck.current_lng is None or truck.last_gps_at is None:
         return False
     if (now - truck.last_gps_at).total_seconds() > cfg.gps_max_age_seconds:
+        return False
+
+    active_bookings = list(active_bookings)
+    if not booking.allow_sharing and active_bookings:
+        return False
+    if any(not existing.allow_sharing for existing in active_bookings):
         return False
 
     body = (truck.body_type or "").strip().upper()
@@ -265,6 +353,35 @@ def get_truck_onboard_materials(db: Session, truck_id: str) -> list[str]:
     return [row[0] for row in active_bookings if row[0]]
 
 
+def is_truck_dispatch_ready(db: Session, truck: Truck) -> bool:
+    """Shared company & truck lifecycle readiness check used by matching, queue, and accept."""
+    if truck.logistics_company_id:
+        if truck.lifecycle_status not in {"READY_TO_LOAD", "REPAIRED"}:
+            return False
+        company = db.query(LogisticsCompany).filter_by(id=truck.logistics_company_id).first()
+        if not company or company.status != "ACTIVE":
+            return False
+    return True
+
+
+def calculate_booking_price(
+    pickup_lat: float,
+    pickup_lng: float,
+    drop_lat: float,
+    drop_lng: float,
+    weight_kg: float,
+    material_type: str = "GENERAL",
+) -> float:
+    """Deterministic server-side shared-freight quote price based on distance, weight, and material."""
+    km = max(1.0, distance_km(pickup_lat, pickup_lng, drop_lat, drop_lng))
+    base_rate = 150.0
+    distance_charge = km * 28.0
+    weight_charge = max(0.0, float(weight_kg)) * 0.25
+    material = (material_type or "GENERAL").strip().upper()
+    multiplier = {"FROZEN": 1.35, "PHARMA": 1.4, "CHEMICAL": 1.25, "LIQUID": 1.2}.get(material, 1.0)
+    return round((base_rate + distance_charge + weight_charge) * multiplier, 2)
+
+
 def find_trucks(db: Session, booking: Booking, now: datetime) -> list[MatchResult]:
     """PDF Section 5: Cheap radius/route filter + compatibility + best_insertion sorted by profit desc."""
     cfg = get_settings(db)
@@ -283,19 +400,18 @@ def find_trucks(db: Session, booking: Booking, now: datetime) -> list[MatchResul
     trucks = db.query(Truck).filter(Truck.status.in_(["IDLE", "ON_TRIP"])).all()
     matches: list[MatchResult] = []
     for t in trucks:
-        # Legacy/shared demo trucks without an owner keep the existing behavior.
-        # Fleet-owned trucks must complete onboarding and be load-ready to dispatch.
-        if t.logistics_company_id and t.lifecycle_status not in {"READY_TO_LOAD", "REPAIRED"}:
+        if not is_truck_dispatch_ready(db, t):
             continue
-        if t.logistics_company_id:
-            company = db.query(LogisticsCompany).filter_by(id=t.logistics_company_id).first()
-            if not company or company.status != "ACTIVE":
-                continue
         if t.id in rejected_truck_ids or t.id in pending_truck_ids:
             continue
         driver = db.query(Driver).filter(Driver.truck_id == t.id).first()
+        active_bookings = (
+            db.query(Booking)
+            .filter(Booking.truck_id == t.id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"]))
+            .all()
+        )
         materials = get_truck_onboard_materials(db, t.id)
-        if not compatible(t, booking, materials, driver, now, cfg):
+        if not compatible(t, booking, materials, driver, now, cfg, active_bookings):
             continue
         stops = get_truck_active_stops(db, t.id)
         route_points = [(float(t.current_lat), float(t.current_lng))]
@@ -315,7 +431,7 @@ def find_trucks(db: Session, booking: Booking, now: datetime) -> list[MatchResul
         if not near_route:
             continue
         m = best_insertion(t, stops, booking, now, cfg)
-        if m:
+        if m and us_capacity_check(db, t, m.route)[0]:
             matches.append(m)
     matches.sort(key=lambda m: -m.profit)
     return matches

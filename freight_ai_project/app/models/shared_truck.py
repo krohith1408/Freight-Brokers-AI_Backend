@@ -73,6 +73,18 @@ class Truck(Base):
     reg_no = Column(String(64), nullable=False, unique=True, index=True)
     logistics_company_id = Column(String(36), ForeignKey("logistics_companies.id", ondelete="RESTRICT"), nullable=True, index=True)
     truck_type_id = Column(String(36), ForeignKey("truck_types.id", ondelete="SET NULL"), nullable=True, index=True)
+    truck_type_code = Column(String(64), nullable=True, index=True)
+    capacity_review_required = Column(Boolean, default=False, nullable=False)
+    measured_payload_lb = Column(Float, nullable=True)
+    measured_length_in = Column(Float, nullable=True)
+    measured_width_in = Column(Float, nullable=True)
+    measured_height_in = Column(Float, nullable=True)
+    measured_door_width_in = Column(Float, nullable=True)
+    measured_door_height_in = Column(Float, nullable=True)
+    measured_bulk_cuft = Column(Float, nullable=True)
+    tank_compartments_gal = Column(JSON, nullable=True)
+    last_product = Column(String(128), nullable=True)
+    cleaning_recorded = Column(Boolean, default=False, nullable=False)
     body_type = Column(String(64), nullable=False)  # DRY_VAN, REEFER, FLATBED, BOX_TRUCK, TANKER
     max_weight_kg = Column(Float, nullable=False)
     max_volume_m3 = Column(Float, nullable=False)
@@ -152,6 +164,18 @@ class Booking(Base):
     weight_kg = Column(Float, nullable=False)
     volume_m3 = Column(Float, nullable=False)
     material_type = Column(String(64), nullable=False)  # FOOD, FROZEN, CHEMICAL, GENERAL, MACHINERY
+    allow_sharing = Column(Boolean, default=True, server_default=text("true"), nullable=False)
+    weight_lb = Column(Float, nullable=True)
+    cargo_kind = Column(String(16), nullable=True)
+    pieces = Column(Integer, nullable=True)
+    piece_length_in = Column(Float, nullable=True)
+    piece_width_in = Column(Float, nullable=True)
+    piece_height_in = Column(Float, nullable=True)
+    stackable = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    gallons = Column(Float, nullable=True)
+    bulk_cuft = Column(Float, nullable=True)
+    product = Column(String(128), nullable=True)
+    capacity_review_required = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     price = Column(Float, nullable=False)
     ready_at = Column(DateTime, nullable=False)
     deliver_by = Column(DateTime, nullable=False)
@@ -159,6 +183,8 @@ class Booking(Base):
     truck_id = Column(String(36), ForeignKey("trucks.id", ondelete="SET NULL"), nullable=True, index=True)
     pickup_otp = Column(String(16), default=_otp, nullable=False)
     drop_otp = Column(String(16), default=_otp, nullable=False)
+    pickup_otp_attempts = Column(Integer, default=0, server_default=text("0"), nullable=False)
+    drop_otp_attempts = Column(Integer, default=0, server_default=text("0"), nullable=False)
     actual_weight_kg = Column(Float, nullable=True)
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -166,6 +192,15 @@ class Booking(Base):
 
 class Trip(Base):
     __tablename__ = "trips"
+    __table_args__ = (
+        Index(
+            "ix_one_active_trip_per_truck",
+            "truck_id",
+            unique=True,
+            postgresql_where=text("status = 'ACTIVE'"),
+            sqlite_where=text("status = 'ACTIVE'"),
+        ),
+    )
 
     id = Column(String(36), primary_key=True, default=_uuid, index=True)
     truck_id = Column(String(36), ForeignKey("trucks.id", ondelete="CASCADE"), nullable=False, index=True)

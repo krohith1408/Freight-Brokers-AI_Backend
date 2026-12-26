@@ -18,8 +18,19 @@ from app.services.shared_truck.matching import (
     get_settings,
     get_truck_active_stops,
     get_truck_onboard_materials,
+    is_truck_dispatch_ready,
     travel_timedelta,
+    us_capacity_check,
 )
+from app.services.shared_truck.us_truck_capacity import (
+    cuft_to_m3,
+    cuin_to_m3,
+    gallons_to_m3,
+    kg_to_lb,
+    lb_to_kg,
+)
+
+MAX_OTP_ATTEMPTS = 5
 
 
 class OfferExpiredError(Exception):
@@ -31,6 +42,10 @@ class OfferStaleError(Exception):
 
 
 class ProofVerificationError(Exception):
+    pass
+
+
+class OtpAttemptsExceededError(Exception):
     pass
 
 
@@ -184,8 +199,16 @@ def accept_offer(db: Session, offer_id: str, now: datetime | None = None) -> dic
         raise OfferStaleError("Truck state changed before offer was accepted")
 
     stops = get_truck_active_stops(db, truck.id)
-    match = best_insertion(truck, stops, booking, now, cfg)
-    if match is None:
+    driver = db.query(Driver).filter_by(truck_id=truck.id).first()
+    active_bookings = db.query(Booking).filter(
+        Booking.truck_id == truck.id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"])
+    ).all()
+    materials = get_truck_onboard_materials(db, truck.id)
+    if not is_truck_dispatch_ready(db, truck) or not compatible(truck, booking, materials, driver, now, cfg, active_bookings):
+        match = None
+    else:
+        match = best_insertion(truck, stops, booking, now, cfg)
+    if match is None or not us_capacity_check(db, truck, match.route)[0]:
         offer.status = "EXPIRED"
         booking.status = "WAITING"
         db.commit()
@@ -279,6 +302,8 @@ def recommend_for_truck(db: Session, truck: Truck, now: datetime | None = None) 
     """PDF Section 9: Recommend best waiting booking using profit + waited_hours * WAIT_BONUS."""
     now = now or datetime.utcnow()
     cfg = get_settings(db)
+    if not is_truck_dispatch_ready(db, truck):
+        return None
     if db.query(Offer).filter(Offer.truck_id == truck.id, Offer.status == "PENDING").first():
         return None
 
@@ -299,14 +324,19 @@ def recommend_for_truck(db: Session, truck: Truck, now: datetime | None = None) 
             continue
         if db.query(Offer).filter(Offer.booking_id == b.id, Offer.status == "PENDING").first():
             continue
-        if not compatible(truck, b, materials, driver, now, cfg):
+        active_bookings = (
+            db.query(Booking)
+            .filter(Booking.truck_id == truck.id, Booking.status.in_(["ASSIGNED", "PICKED_UP", "CANCELLED"]))
+            .all()
+        )
+        if not compatible(truck, b, materials, driver, now, cfg, active_bookings):
             continue
         near_truck = distance_km(truck.current_lat, truck.current_lng, b.pickup_lat, b.pickup_lng) <= cfg.search_radius_km
         near_stop = any(distance_km(s.lat, s.lng, b.pickup_lat, b.pickup_lng) <= cfg.search_radius_km for s in stops)
         if not (near_truck or near_stop):
             continue
         m = best_insertion(truck, stops, b, now, cfg)
-        if m:
+        if m and us_capacity_check(db, truck, m.route)[0]:
             waited_hours = max(0.0, (now - b.created_at).total_seconds() / 3600.0)
             score = m.profit + waited_hours * cfg.wait_bonus_per_hour
             options.append((score, b, m))
@@ -325,6 +355,7 @@ def complete_stop(
     otp: str,
     photo_url: str,
     actual_weight_kg: float | None = None,
+    actual_measurements: dict | None = None,
     now: datetime | None = None,
 ) -> dict:
     """PDF Section 8: Idempotent stop completion requiring OTP + photo proof; rechecks weight & waiting queue."""
@@ -359,14 +390,42 @@ def complete_stop(
             already_onboard = booking is not None and booking.status in {"PICKED_UP", "CANCELLED", "DELIVERED"}
             if not pickup_completed and not already_onboard:
                 raise ProofVerificationError("Booking must be picked up before delivery")
+        attempts_field = "pickup_otp_attempts" if stop.type == "PICKUP" else "drop_otp_attempts"
+        current_attempts = int(getattr(booking, attempts_field, 0) or 0)
+        if current_attempts >= MAX_OTP_ATTEMPTS:
+            raise OtpAttemptsExceededError("Too many invalid OTP attempts for this stop")
         expected_otp = booking.pickup_otp if stop.type == "PICKUP" else booking.drop_otp
         if not otp or otp.strip() != expected_otp:
+            setattr(booking, attempts_field, current_attempts + 1)
+            db.commit()
             raise ProofVerificationError("Invalid OTP for stop completion")
 
     if stop.type == "PICKUP" and booking is not None:
-        effective_weight = float(actual_weight_kg) if actual_weight_kg is not None else float(booking.weight_kg)
-        if actual_weight_kg is not None and actual_weight_kg != booking.weight_kg:
-            # PDF Section 8: If actual weight differs, recheck later stops before loading
+        actual_measurements = actual_measurements or {}
+        for key in (
+            "weight_lb", "pieces", "piece_length_in", "piece_width_in", "piece_height_in",
+            "gallons", "bulk_cuft", "product",
+        ):
+            value = actual_measurements.get(key)
+            if value is not None:
+                if isinstance(value, (int, float)) and value <= 0:
+                    raise ProofVerificationError(f"{key} must be above zero")
+                setattr(booking, key, value)
+        if booking.weight_lb is not None:
+            booking.weight_kg = lb_to_kg(booking.weight_lb)
+            effective_weight = booking.weight_kg
+        else:
+            effective_weight = float(actual_weight_kg) if actual_weight_kg is not None else float(booking.weight_kg)
+            booking.weight_lb = kg_to_lb(effective_weight)
+        if booking.cargo_kind in {"BOX", "DECK"} and all((booking.pieces, booking.piece_length_in, booking.piece_width_in, booking.piece_height_in)):
+            booking.volume_m3 = cuin_to_m3(booking.pieces * booking.piece_length_in * booking.piece_width_in * booking.piece_height_in)
+        elif booking.gallons:
+            booking.volume_m3 = gallons_to_m3(booking.gallons)
+        elif booking.bulk_cuft:
+            booking.volume_m3 = cuft_to_m3(booking.bulk_cuft)
+        need_later_stops = bool(actual_measurements) or (actual_weight_kg is not None and actual_weight_kg != booking.weight_kg)
+        later_stops = []
+        if need_later_stops:
             later_stops = [
                 RouteStopNode(
                     stop_id=s.id, booking_id=s.booking_id, type=s.type,
@@ -375,6 +434,8 @@ def complete_stop(
                 )
                 for s in db.query(Stop).filter(Stop.trip_id == trip.id, Stop.seq > stop.seq, Stop.status != "DONE").order_by(Stop.seq.asc()).all()
             ]
+        if actual_weight_kg is not None and actual_weight_kg != booking.weight_kg:
+            # PDF Section 8: If actual weight differs, recheck later stops before loading
             orig_load = truck.load_kg
             truck.load_kg = orig_load + effective_weight
             ok = check_route(truck, later_stops, now, cfg.avg_speed_kmh)
@@ -386,6 +447,18 @@ def complete_stop(
             for s in db.query(Stop).filter(Stop.booking_id == booking.id).all():
                 s.weight_kg = effective_weight
 
+        if truck.truck_type_code:
+            pickup_node = RouteStopNode(
+                stop_id=stop.id, booking_id=booking.id, type="PICKUP", lat=stop.lat, lng=stop.lng,
+                weight_kg=effective_weight, volume_m3=booking.volume_m3,
+            )
+            if not us_capacity_check(db, truck, [pickup_node, *later_stops])[0]:
+                raise ProofVerificationError("Actual cargo measurements exceed truck space or require review")
+
+        if booking.cargo_kind in {"TANK", "BULK"} and booking.product:
+            truck.last_product = booking.product
+            truck.cleaning_recorded = False
+
         truck.load_kg += effective_weight
         truck.load_m3 += float(booking.volume_m3)
         booking.status = "PICKED_UP"
@@ -393,10 +466,11 @@ def complete_stop(
     elif stop.type == "DROP" and booking is not None:
         truck.load_kg = max(0.0, float(truck.load_kg) - float(booking.weight_kg))
         truck.load_m3 = max(0.0, float(truck.load_m3) - float(booking.volume_m3))
-        booking.status = "DELIVERED"
+        if booking.status != "CANCELLED":
+            booking.status = "DELIVERED"
         assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
         if assignment:
-            assignment.status = "COMPLETED"
+            assignment.status = "COMPLETED" if booking.status == "DELIVERED" else "CANCELLED"
             assignment.ended_at = now
 
     stop.status = "DONE"
@@ -434,6 +508,11 @@ def cancel_booking(db: Session, booking_id: str, now: datetime | None = None) ->
     if not booking:
         raise ValueError("Booking not found")
 
+    if booking.status == "DELIVERED":
+        raise ValueError("Delivered booking cannot be cancelled")
+    if booking.status == "CANCELLED":
+        raise ValueError("Booking is already cancelled")
+
     if booking.status == "PICKED_UP":
         booking.status = "CANCELLED"
         assignment = db.query(TruckCustomerAssignment).filter_by(booking_id=booking.id).first()
@@ -460,6 +539,14 @@ def cancel_booking(db: Session, booking_id: str, now: datetime | None = None) ->
     if truck:
         truck.version += 1
         db.flush()
+        trip = db.query(Trip).filter(Trip.truck_id == truck.id, Trip.status == "ACTIVE").first()
+        if trip and db.query(Stop).filter(
+            Stop.trip_id == trip.id, Stop.status.in_(["PENDING", "ARRIVED"])
+        ).count() == 0:
+            trip.status = "COMPLETED"
+            trip.ended_at = now
+            if truck.status != "BREAKDOWN":
+                truck.status = "IDLE"
         recommended_offer = recommend_for_truck(db, truck, now)
     db.commit()
     return {
@@ -491,7 +578,14 @@ def report_breakdown(db: Session, truck_id: str, now: datetime | None = None) ->
         else:
             b.status = "WAITING"
             b.truck_id = None
+            db.query(Stop).filter(Stop.booking_id == b.id, Stop.status != "DONE").delete(synchronize_session=False)
         transfer_ids.append(b.id)
+    trip = db.query(Trip).filter(Trip.truck_id == truck.id, Trip.status == "ACTIVE").first()
+    if trip and db.query(Stop).filter(
+        Stop.trip_id == trip.id, Stop.status.in_(["PENDING", "ARRIVED"])
+    ).count() == 0:
+        trip.status = "COMPLETED"
+        trip.ended_at = now
     db.commit()
     return {"truck_id": truck.id, "status": "BREAKDOWN", "affected_bookings": transfer_ids}
 

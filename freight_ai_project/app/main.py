@@ -31,6 +31,24 @@ def _run_retention_once():
         return purge_expired_data(db, dry_run=False)
 
 
+def _expire_shared_offers_once():
+    from app.services.shared_truck.operations import expire_stale_offers_and_bookings
+
+    with SessionLocal() as db:
+        return expire_stale_offers_and_bookings(db)
+
+
+async def _shared_offer_expiry_loop():
+    while True:
+        try:
+            summary = await asyncio.to_thread(_expire_shared_offers_once)
+            if summary.get("expired_offers") or summary.get("expired_bookings"):
+                logger.info("Shared-truck expiry task processed %s", summary)
+        except Exception:
+            logger.exception("Scheduled shared-truck offer expiry failed")
+        await asyncio.sleep(30)
+
+
 async def _retention_loop():
     while True:
         try:
@@ -54,6 +72,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_retention_loop(), name="data-retention-cleanup")
         if settings.DATA_RETENTION_ENABLED else None
     )
+    expiry_task = asyncio.create_task(_shared_offer_expiry_loop(), name="shared-truck-offer-expiry")
     if settings.EMAIL_AUTO_SYNC_ENABLED:
         if settings.EMAIL_CELERY_ENABLED:
             logger.info("Email inbox/reply polling is delegated to the Celery Beat service")
@@ -81,6 +100,12 @@ async def lifespan(app: FastAPI):
             retention_task.cancel()
             try:
                 await retention_task
+            except asyncio.CancelledError:
+                pass
+        if expiry_task is not None:
+            expiry_task.cancel()
+            try:
+                await expiry_task
             except asyncio.CancelledError:
                 pass
 
