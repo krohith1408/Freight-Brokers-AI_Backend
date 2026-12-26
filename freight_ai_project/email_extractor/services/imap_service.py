@@ -290,9 +290,23 @@ def sync_mailbox(db, limit=None, folder=None):
                 last_uid = uid
                 quote_delivery = None
                 if auto_send:
+                    from app.models.batch import EmailOutbox
+                    idem_key = f"quote:{quotation.id}"
+                    if not db.query(EmailOutbox.id).filter_by(idempotency_key=idem_key).first():
+                        db.add(EmailOutbox(
+                            idempotency_key=idem_key,
+                            quotation_id=quotation.id,
+                            rfq_id=rfq_record.id,
+                            recipient_email=rfq_record.customer_email or "",
+                            status="PENDING",
+                        ))
+                        db.commit()
                     if settings.EMAIL_CELERY_ENABLED:
                         from email_queue.tasks import deliver_quotation
-                        deliver_quotation.delay(quotation.id, rfq_record.id)
+                        try:
+                            deliver_quotation.apply_async(args=[quotation.id, rfq_record.id], queue="email_send")
+                        except Exception as exc:
+                            logger.error("Failed to publish auto-send job for RFQ %s; outbox will republish: %s", rfq_record.id, exc)
                     else:
                         for attempt in range(max(1, settings.AUTO_SEND_MAX_SMTP_RETRIES)):
                             try:

@@ -28,8 +28,20 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     task_track_started=True,
-    task_routes={"email_queue.sync_customer_replies": {"queue": "email_sync"}},
+    task_routes={
+        "email_queue.process_csv_chunk": {"queue": "quote_calc"},
+        "email_queue.deliver_quotation": {"queue": "email_send"},
+        "email_queue.send_outbound_email": {"queue": "email_send"},
+        "email_queue.send_communication_draft": {"queue": "email_send"},
+        "email_queue.send_rfq_quote": {"queue": "email_send"},
+        "email_queue.sync_customer_replies": {"queue": "email_sync"},
+        "email_queue.republish_pending_outbox": {"queue": "email_sync"},
+    },
     beat_schedule={
+        "republish-pending-outbox": {
+            "task": "email_queue.republish_pending_outbox",
+            "schedule": schedule(max(5, settings.EMAIL_OUTBOX_REPUBLISH_SECONDS)),
+        },
         **({
             "sync-customer-replies": {
                 "task": "email_queue.sync_customer_replies",

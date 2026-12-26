@@ -29,15 +29,18 @@ def purge_expired_data(db: Session, *, now: datetime | None = None, dry_run: boo
         LoadRecord.closed_at < cutoff,
     ).all()
     closed_load_ids = {load.id for load in closed_loads}
-    linked_active_rfq_ids = {
-        load.rfq_id for load in db.query(LoadRecord.rfq_id).filter(
-            LoadRecord.rfq_id.isnot(None), LoadRecord.id.notin_(closed_load_ids or {""})
-        ).all()
-    }
-    closed_rfqs = db.query(RFQRecord).filter(
-        RFQRecord.closed_at.isnot(None), RFQRecord.closed_at < cutoff,
-        RFQRecord.id.notin_(linked_active_rfq_ids or {""}),
-    ).all()
+    active_load_query = db.query(LoadRecord.rfq_id).filter(LoadRecord.rfq_id.isnot(None))
+    if closed_load_ids:
+        active_load_query = active_load_query.filter(LoadRecord.id.notin_(closed_load_ids))
+    linked_active_rfq_ids = {load.rfq_id for load in active_load_query.all()}
+
+    closed_rfq_query = db.query(RFQRecord).filter(
+        RFQRecord.closed_at.isnot(None),
+        RFQRecord.closed_at < cutoff,
+    )
+    if linked_active_rfq_ids:
+        closed_rfq_query = closed_rfq_query.filter(RFQRecord.id.notin_(linked_active_rfq_ids))
+    closed_rfqs = closed_rfq_query.all()
     closed_rfq_ids = {rfq.id for rfq in closed_rfqs}
 
     source_email_ids = {rfq.source_email_id for rfq in closed_rfqs if rfq.source_email_id}

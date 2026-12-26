@@ -1,12 +1,15 @@
-"""Live road-distance calculation through OSRM with master and coordinate fallbacks."""
+"""Live road-distance calculation through OSRM with lane caching and fallbacks."""
 import logging
 import math
+import threading
 
 import httpx
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+_LANE_ROUTE_CACHE: dict[tuple[float, float, float, float], dict] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def _haversine_miles(origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float) -> float:
@@ -87,6 +90,12 @@ class DistanceRoutingService:
             if not (-90 <= destination_lat <= 90 and -180 <= destination_lon <= 180):
                 return DistanceRoutingService._unavailable("Destination coordinates are invalid")
 
+            cache_key = (round(origin_lat, 3), round(origin_lon, 3), round(destination_lat, 3), round(destination_lon, 3))
+            with _CACHE_LOCK:
+                cached = _LANE_ROUTE_CACHE.get(cache_key)
+            if cached is not None:
+                return dict(cached)
+
             url = (
                 f"{settings.OSRM_BASE_URL.rstrip('/')}/route/v1/driving/"
                 f"{origin_lon},{origin_lat};{destination_lon},{destination_lat}"
@@ -113,7 +122,7 @@ class DistanceRoutingService:
                     DistanceRoutingService._coordinate_fallback(origin_coords, destination_coords)
                     or DistanceRoutingService._unavailable("OSRM returned invalid route values")
                 )
-            return {
+            result = {
                 "road_distance_miles": round(meters / 1609.344, 2),
                 "estimated_driving_hours": round(seconds / 3600, 2),
                 "route_status": "CALCULATED",
@@ -124,6 +133,10 @@ class DistanceRoutingService:
                 "source": "OSRM / OpenStreetMap live road route",
                 "route_error": None,
             }
+            with _CACHE_LOCK:
+                if len(_LANE_ROUTE_CACHE) < 10_000:
+                    _LANE_ROUTE_CACHE[cache_key] = dict(result)
+            return result
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
             logger.warning("OSRM distance request failed (%s)", type(exc).__name__)
             return (

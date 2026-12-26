@@ -334,103 +334,119 @@ async def upload_rfq_file_and_send(
     }
 
 
-@router.post("/upload-csv-and-send", status_code=status.HTTP_201_CREATED, dependencies=[Depends(_require_broker)])
+@router.post("/upload-csv-and-send", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(_require_broker)])
 async def upload_csv_rfqs_and_send(
     file: UploadFile = File(..., description="Upload CSV file with customer RFQ rows"),
     recipient_email: Optional[str] = Form(None, description="Optional override destination email for all rows"),
-    auto_send: bool = Form(False, description="Deprecated; quotes require broker approval before sending"),
+    auto_send: bool = Form(False, description="Enable automatic sending when all auto-send gates pass"),
     db: Session = Depends(get_db),
 ):
-    """Upload a CSV of RFQ records, calculate draft quotes, and hold them for broker review."""
-    from app.services.csv_upload import read_validated_csv
-    from app.services.quotation_automation import create_inbox_quotation, deliver_approved_quotation
-    from email_extractor.services.smtp_service import MailSendError
+    """Save CSV + BulkBatch record immediately and enqueue Celery chunks of 500 rows.
 
+    Never calls SMTP, OSRM, or Nominatim inside the web request.
+    """
+    from pathlib import Path
+    from app.models.batch import BulkBatch
+    from app.services.csv_upload import read_validated_csv
+
+    raw_bytes = await file.read()
+    if len(raw_bytes) > settings.CSV_MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"CSV file exceeds maximum size limit ({settings.CSV_MAX_UPLOAD_BYTES} bytes)",
+        )
+    await file.seek(0)
     _, rows = await read_validated_csv(
         file,
         allowed_columns=RFQ_CSV_COLUMNS,
         require_any_columns={"customer_email", "origin_city", "origin_zip", "destination_city", "destination_zip"},
     )
-    results = []
-    for idx, row in enumerate(rows, start=1):
-        target_email = (recipient_email or row.get("customer_email") or "").strip() or None
-        weight_raw = row.get("weight_lbs") or row.get("weight")
-        pallets_raw = row.get("pallet_count") or row.get("pallets")
-        try:
-            weight_val = float(weight_raw) if weight_raw not in (None, "") else None
-            if weight_val is not None and (not math.isfinite(weight_val) or weight_val <= 0):
-                raise ValueError("weight_lbs must be a positive finite number")
-            pallets_val = int(float(pallets_raw)) if pallets_raw not in (None, "") else None
-            if pallets_val is not None and pallets_val < 0:
-                raise ValueError("pallet_count cannot be negative")
-            pickup_date = _parse_import_date(row.get("pickup_date"))
-            delivery_date = _parse_import_date(row.get("delivery_date"))
-        except (TypeError, ValueError, OverflowError) as exc:
-            results.append({"row": idx, "sent": False, "error": str(exc)})
-            continue
-        reqs_raw = (row.get("special_requirements") or "").strip()
-        special_reqs = [s.strip() for s in reqs_raw.split("|") if s.strip()] if reqs_raw else []
-
-        rfq_record = RFQRecord(
-            tenant_id=settings.MAPS_TENANT_ID or None,
-            source_type="MANUAL_UPLOAD",
-            is_rfq=True,
-            rfq_classification="SPOT_QUOTE",
-            confidence_score=1.0,
-            customer_name=(row.get("customer_name") or "").strip() or None,
-            customer_email=target_email,
-            customer_phone=(row.get("customer_phone") or "").strip() or None,
-            phone_number=(row.get("customer_phone") or "").strip() or None,
-            customer_company=(row.get("customer_company") or "").strip() or None,
-            origin_city=(row.get("origin_city") or "").strip() or None,
-            origin_state=(row.get("origin_state") or "").strip() or None,
-            origin_zip=(row.get("origin_zip") or "").strip() or None,
-            destination_city=(row.get("destination_city") or "").strip() or None,
-            destination_state=(row.get("destination_state") or "").strip() or None,
-            destination_zip=(row.get("destination_zip") or "").strip() or None,
-            pickup_date=pickup_date,
-            delivery_date=delivery_date,
-            equipment_type=(row.get("equipment_type") or "").strip() or None,
-            commodity=(row.get("commodity") or "").strip() or None,
-            item_transport=(row.get("commodity") or "").strip() or None,
-            weight_lbs=weight_val,
-            weight=weight_val,
-            pallet_count=pallets_val,
-            special_requirements=special_reqs,
-            missing_fields=[],
-            evidence_map={"_extraction": {"provider": "csv_upload", "row": idx}},
-            raw_text=str(dict(row)),
-            status="PENDING_REVIEW",
-            quote_currency="USD",
+    if len(rows) > settings.CSV_MAX_ROWS:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"CSV exceeds maximum row limit ({settings.CSV_MAX_ROWS} rows)",
         )
-        db.add(rfq_record)
-        db.flush()
 
-        quotation, eligible = create_inbox_quotation(db, rfq_record, allow_auto_send=auto_send)
-        db.commit()
-        db.refresh(rfq_record)
+    batch_dir = Path(settings.UPLOAD_DIR) / "csv_batches"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(file.filename or "batch.csv").name
+    batch = BulkBatch(
+        filename=safe_name,
+        stored_path="",
+        recipient_email_override=(recipient_email or "").strip() or None,
+        auto_send=bool(auto_send),
+        status="QUEUED",
+        total_rows=len(rows),
+        processed_rows=0,
+        sent_count=0,
+        failed_count=0,
+    )
+    db.add(batch)
+    db.flush()
+    stored_path = batch_dir / f"{batch.id}_{safe_name}"
+    stored_path.write_bytes(raw_bytes)
+    batch.stored_path = str(stored_path)
+    db.commit()
+    db.refresh(batch)
 
-        sent = False
-        delivery_error = None
-        if eligible and auto_send:
+    chunk_size = max(1, settings.CSV_BATCH_CHUNK_SIZE)
+    chunks = [rows[i:i + chunk_size] for i in range(0, len(rows), chunk_size)]
+    if settings.EMAIL_CELERY_ENABLED:
+        from email_queue.tasks import process_csv_chunk
+        for chunk in chunks:
             try:
-                deliver_approved_quotation(db, quotation, rfq_record)
-                sent = True
-            except MailSendError as exc:
-                delivery_error = str(exc)
+                process_csv_chunk.apply_async(
+                    args=[batch.id, chunk, bool(auto_send), batch.recipient_email_override],
+                    queue="quote_calc",
+                )
+            except Exception as exc:
+                batch.error_message = f"Queue publish failed: {exc}"[:2000]
+                db.commit()
+                break
 
-        results.append({
-            "row": idx,
-            "rfq_id": rfq_record.id,
-            "quotation_id": quotation.id,
-            "recipient_email": rfq_record.customer_email,
-            "recommended_vehicle": rfq_record.equipment_type,
-            "quote_amount": float(quotation.approved_amount or quotation.recommended_amount) if (quotation.approved_amount or quotation.recommended_amount) is not None else None,
-            "quotation_status": quotation.status,
-            "sent": sent,
-            "delivery_error": delivery_error,
-        })
-    return {"processed_rows": len(results), "sent_count": sum(1 for r in results if r["sent"]), "results": results}
+    return {
+        "batch_id": batch.id,
+        "status": batch.status,
+        "total": batch.total_rows,
+        "chunks": len(chunks),
+    }
+
+
+@router.get("/batches/{batch_id}", dependencies=[Depends(_require_broker)])
+def get_bulk_batch_status(batch_id: str, db: Session = Depends(get_db)):
+    from app.models.batch import BulkBatch
+
+    batch = db.query(BulkBatch).filter_by(id=batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    pending = max(0, int(batch.total_rows or 0) - int(batch.processed_rows or 0) - int(batch.failed_count or 0))
+    return {
+        "batch_id": batch.id,
+        "status": batch.status,
+        "total": batch.total_rows,
+        "processed": batch.processed_rows,
+        "sent": batch.sent_count,
+        "failed": batch.failed_count,
+        "pending": pending,
+        "error_message": batch.error_message,
+        "created_at": batch.created_at,
+        "updated_at": batch.updated_at,
+    }
+
+
+@router.post("/batches/{batch_id}/retry-failed", dependencies=[Depends(_require_broker)])
+def retry_failed_batch_emails(batch_id: str, db: Session = Depends(get_db)):
+    from app.models.batch import BulkBatch, EmailOutbox
+
+    batch = db.query(BulkBatch).filter_by(id=batch_id).first()
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    failed_jobs = db.query(EmailOutbox).filter_by(batch_id=batch.id, status="FAILED").all()
+    for job in failed_jobs:
+        job.status = "PENDING"
+        job.last_error = None
+    db.commit()
+    return {"batch_id": batch.id, "requeued_count": len(failed_jobs)}
 
 
 @router.post("/inbox/sync", dependencies=[Depends(protect)])

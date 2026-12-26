@@ -18,6 +18,7 @@ from app.routers.shared_truck import router as shared_truck_router
 from email_extractor.api.routes import router as email_router
 from email_extractor.api.nlp_routes import router as nlp_email_router
 import email_extractor.models  # register email tables with SQLAlchemy metadata
+import app.models.batch  # register bulk batch and outbox tables with SQLAlchemy metadata
 from email_extractor.services.background_sync import email_sync_loop, mailbox_credentials_ready
 from app.database import SessionLocal
 from app.services.retention import purge_expired_data

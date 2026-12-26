@@ -84,6 +84,11 @@ class Settings(BaseSettings):
     AUTO_SEND_MAX_AMOUNT: float = 0.0
     AUTO_SEND_ALLOWED_SENDERS: str = ""
     AUTO_SEND_MAX_SMTP_RETRIES: int = 3
+    CSV_MAX_UPLOAD_BYTES: int = 20 * 1024 * 1024
+    CSV_MAX_ROWS: int = 50000
+    CSV_BATCH_CHUNK_SIZE: int = 500
+    EMAIL_SEND_RATE_LIMIT: str = "60/m"
+    EMAIL_OUTBOX_REPUBLISH_SECONDS: int = 30
     FETCH_UNREAD_ONLY: bool = False
     DOWNLOAD_ATTACHMENTS: bool = True
     ATTACHMENT_DIRECTORY: str = os.path.join(BASE_DIR, "extracted_data", "attachments")
