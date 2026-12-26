@@ -95,6 +95,10 @@ def quote_approval_hash(rfq: RFQRecord, amount, carrier_cost=None) -> str:
         "pallet_count", "dimensions", "special_requirements",
     )
     snapshot = {name: getattr(rfq, name, None) for name in fields}
+    for num_field in ("weight_lbs", "weight"):
+        val = snapshot.get(num_field)
+        if val is not None:
+            snapshot[num_field] = str(Decimal(str(val)).quantize(Decimal("0.01")))
     snapshot["amount"] = str(Decimal(str(amount)).quantize(Decimal("0.01")))
     snapshot["carrier_cost"] = str(Decimal(str(carrier_cost)).quantize(Decimal("0.01"))) if carrier_cost is not None else None
     canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
