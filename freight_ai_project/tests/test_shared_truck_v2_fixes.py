@@ -385,15 +385,17 @@ def test_9_load_transfer_and_repaired_truck_with_goods_stays_on_trip():
     assert r_rep.status_code == 200
     assert r_rep.json()["status"] == "ON_TRIP"
 
-    # Transfer is allowed only from a BREAKDOWN truck with handover proof
+    # Transfer is allowed only from a BREAKDOWN truck with handover photo + server-generated code
     db = TestingSession()
     db.get(Truck, t1_id).status = "BREAKDOWN"
+    db.get(Booking, b_id).transfer_handover_code = "556677"
     db.commit()
     db.close()
     r_tr = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
         "booking_id": b_id,
         "to_truck_id": t2_id,
         "handover_photo_url": "s3://handover.jpg",
+        "handover_code": "556677",
     })
     assert r_tr.status_code == 200
     db = TestingSession()

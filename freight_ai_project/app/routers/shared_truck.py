@@ -23,7 +23,11 @@ from app.services.shared_truck.us_truck_capacity import (
     kg_to_lb,
     lb_to_kg,
 )
-from app.services.shared_truck.notifications import send_customer_delivery_otp, send_customer_pickup_otp
+from app.services.shared_truck.notifications import (
+    send_customer_delivery_otp,
+    send_customer_pickup_otp,
+    send_transfer_handover_otp,
+)
 from app.services.shared_truck.operations import (
     OfferExpiredError,
     OfferStaleError,
@@ -734,6 +738,38 @@ def resend_booking_otp(
     return {"booking_id": booking.id, "event": payload.event, "sent": sent}
 
 
+class TransferCodeRequest(BaseModel):
+    booking_id: str
+    to_truck_id: str
+
+
+@router.post("/trucks/{truck_id}/transfer/request-code", dependencies=[Depends(_require_broker)])
+def request_transfer_handover_code_route(
+    truck_id: str,
+    payload: TransferCodeRequest,
+    db: Session = Depends(get_db),
+    identity: dict = Depends(authenticate_dependency),
+):
+    from_truck = _check_truck_owner(db, truck_id, identity)
+    to_truck = _check_truck_owner(db, payload.to_truck_id, identity)
+    if from_truck.status != "BREAKDOWN":
+        raise HTTPException(422, "Handover code can be requested only for a BREAKDOWN truck")
+    booking = db.query(Booking).filter_by(id=payload.booking_id).first()
+    if booking is None or booking.truck_id != from_truck.id:
+        raise HTTPException(404, "Booking not found on the source truck")
+    driver = db.query(Driver).filter_by(truck_id=to_truck.id).first()
+    customer = db.query(SharedCustomer).filter_by(id=booking.customer_id).first()
+    phone = driver.phone if driver and driver.phone else (customer.phone if customer else "")
+    if not phone:
+        raise HTTPException(422, "No recipient phone available for handover code")
+    code = _otp()
+    booking.transfer_handover_code = code
+    booking.transfer_handover_attempts = 0
+    db.commit()
+    sent = send_transfer_handover_otp(phone, code)
+    return {"booking_id": booking.id, "from_truck_id": from_truck.id, "to_truck_id": to_truck.id, "sent": sent}
+
+
 @router.post("/trucks/{truck_id}/transfer", dependencies=[Depends(_require_broker)])
 def transfer_truck_load_route(
     truck_id: str,
@@ -754,6 +790,8 @@ def transfer_truck_load_route(
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except OtpAttemptsExceededError as exc:
+        raise HTTPException(429, str(exc)) from exc
     except ProofVerificationError as exc:
         raise HTTPException(422, str(exc)) from exc
 

@@ -75,3 +75,8 @@ def send_customer_pickup_otp(phone: str, otp: str) -> bool:
 def send_customer_delivery_otp(phone: str, otp: str) -> bool:
     """Deliver only the drop code to the receiving customer at delivery arrival."""
     return _send_customer_stop_otp(phone, "delivery", otp)
+
+
+def send_transfer_handover_otp(phone: str, otp: str) -> bool:
+    """Deliver a one-time breakdown transfer handover code privately."""
+    return _send_customer_stop_otp(phone, "transfer_handover", otp)

@@ -48,7 +48,12 @@ class MatchResult:
     profit: float
 
 
-def us_capacity_check(db: Session, truck: Truck, route: Sequence[RouteStopNode]) -> tuple[bool, str]:
+def us_capacity_check(
+    db: Session,
+    truck: Truck,
+    route: Sequence[RouteStopNode],
+    extra_onboard: Sequence[Booking] = (),
+) -> tuple[bool, str]:
     """Check a US equipment route in the catalog module's native inch/lb units."""
     code = (truck.truck_type_code or "").strip()
     if not code:
@@ -86,6 +91,9 @@ def us_capacity_check(db: Session, truck: Truck, route: Sequence[RouteStopNode])
         b for b in get_truck_onboard_bookings(db, truck.id)
         if b.status in {"PICKED_UP", "CANCELLED"}
     ]
+    for extra in extra_onboard:
+        if extra is not None and all(existing.id != extra.id for existing in onboard_bookings):
+            onboard_bookings.append(extra)
     onboard_ids = {b.id for b in onboard_bookings}
     for b in onboard_bookings:
         bookings.setdefault(b.id, b)
@@ -249,8 +257,14 @@ def compatible(
     return True
 
 
-def check_route(truck: Truck, route: Sequence[RouteStopNode], now: datetime, avg_speed_kmh: float = 55.0) -> bool:
-    """PDF Section 5: Check weight, volume, ready_at, and deliver_by on EVERY part of the route."""
+def check_route(
+    truck: Truck,
+    route: Sequence[RouteStopNode],
+    now: datetime,
+    avg_speed_kmh: float = 55.0,
+    check_deadlines: bool = True,
+) -> bool:
+    """PDF Section 5: Check weight, volume, and optionally ready_at/deliver_by on EVERY part of the route."""
     weight = float(truck.load_kg or 0.0)
     volume = float(truck.load_m3 or 0.0)
     if weight > truck.max_weight_kg or volume > truck.max_volume_m3:
@@ -261,12 +275,12 @@ def check_route(truck: Truck, route: Sequence[RouteStopNode], now: datetime, avg
     for s in route:
         t += travel_timedelta(pos_lat, pos_lng, s.lat, s.lng, avg_speed_kmh)
         if s.type == "PICKUP":
-            if s.ready_at and t < s.ready_at:
+            if check_deadlines and s.ready_at and t < s.ready_at:
                 t = s.ready_at
             weight += float(s.weight_kg or 0.0)
             volume += float(s.volume_m3 or 0.0)
         elif s.type == "DROP":
-            if s.deliver_by and t > s.deliver_by:
+            if check_deadlines and s.deliver_by and t > s.deliver_by:
                 return False
             weight = max(0.0, weight - float(s.weight_kg or 0.0))
             volume = max(0.0, volume - float(s.volume_m3 or 0.0))

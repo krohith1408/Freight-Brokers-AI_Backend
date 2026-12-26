@@ -187,6 +187,7 @@ def test_3_transfer_only_from_breakdown_and_requires_handover_proof():
     # Set BREAKDOWN, then reject transfer without handover photo or code
     db = TestingSession()
     db.get(Truck, t1_id).status = "BREAKDOWN"
+    db.get(Booking, b_id).transfer_handover_code = "778899"
     db.commit()
     db.close()
 
@@ -195,9 +196,10 @@ def test_3_transfer_only_from_breakdown_and_requires_handover_proof():
     })
     assert r_no_proof.status_code == 422
 
-    # With handover_photo_url -> succeeds
+    # With handover_photo_url AND server-generated handover_code -> succeeds
     r_ok = client.post(f"/api/v1/shared/trucks/{t1_id}/transfer", json={
-        "booking_id": b_id, "to_truck_id": t2_id, "handover_photo_url": "s3://handover.jpg",
+        "booking_id": b_id, "to_truck_id": t2_id,
+        "handover_photo_url": "s3://handover.jpg", "handover_code": "778899",
     })
     assert r_ok.status_code == 200
 
