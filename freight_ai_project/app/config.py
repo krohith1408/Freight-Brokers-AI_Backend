@@ -79,8 +79,11 @@ class Settings(BaseSettings):
     SHARED_TRUCK_SMS_FROM: str = ""
     CELERY_BROKER_URL: str = "amqp://guest:guest@localhost:5672//"
     CELERY_RESULT_BACKEND: str = "rpc://"
-    # Quotes remain drafts until a broker explicitly approves and sends them.
+    # Automatic RFQ quote sending (disabled by default; broker review required when false).
     AUTO_SEND_COMPLETE_RFQ_QUOTES: bool = False
+    AUTO_SEND_MAX_AMOUNT: float = 0.0
+    AUTO_SEND_ALLOWED_SENDERS: str = ""
+    AUTO_SEND_MAX_SMTP_RETRIES: int = 3
     FETCH_UNREAD_ONLY: bool = False
     DOWNLOAD_ATTACHMENTS: bool = True
     ATTACHMENT_DIRECTORY: str = os.path.join(BASE_DIR, "extracted_data", "attachments")

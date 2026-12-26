@@ -12,13 +12,65 @@ from app.config import settings
 from app.models.operations import CustomerPricingRule, LaneRateHistory
 from app.models.quotation import QuotationAuditLog, QuotationCalculation
 from app.models.rfq import RFQRecord
+from email.utils import make_msgid
 from app.services.freight_engine import FreightQuotationEngine
 from app.services.freight_engine.quotation_documents import build_customer_email, build_customer_pdf
+from app.services.local_nlp_rfq_extractor import extract as extract_rfq_with_local_nlp
 from email_extractor.models import EmailRecord, ExtractedEmailData
 from email_extractor.services.extraction import extract_email_fields
 from email_extractor.services.smtp_service import MailSendError, send_email
 
 VALID_EMAIL = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
+_NOREPLY_PATTERNS = ("no-reply", "noreply", "do-not-reply", "donotreply", "mailer-daemon", "postmaster", "bounce")
+_AUTO_SUBJECT_PATTERN = re.compile(
+    r"\b(?:out of office|automatic reply|auto[- ]?reply|autoreply|undeliverable|"
+    r"delivery status notification|mail delivery failed|returned mail|vacation reply)\b",
+    re.I,
+)
+_HUMAN_FIELD_LABELS = {
+    "customer_phone": "contact phone number",
+    "origin": "pickup city/state or ZIP code",
+    "destination": "delivery city/state or ZIP code",
+    "pickup_date": "pickup date",
+    "equipment_type": "equipment / truck type",
+    "commodity": "commodity / item being shipped",
+    "weight_lbs": "shipment weight (lbs)",
+}
+
+
+def is_automated_email(
+    sender_email: str | None,
+    subject: str | None = None,
+    headers: dict | None = None,
+    body_text: str | None = None,
+) -> bool:
+    """Return True for our own address, no-reply, bounces, OOO, or other automated emails."""
+    sender = (sender_email or "").strip().casefold()
+    own = (settings.EMAIL_ADDRESS or "").strip().casefold()
+    if not sender:
+        return True
+    if own and sender == own:
+        return True
+    if any(token in sender for token in _NOREPLY_PATTERNS):
+        return True
+    norm_headers = {str(k).casefold(): str(v).strip().casefold() for k, v in (headers or {}).items()}
+    auto_submitted = norm_headers.get("auto-submitted", "")
+    if auto_submitted and auto_submitted != "no":
+        return True
+    if norm_headers.get("precedence", "") in {"bulk", "junk", "list", "auto_reply"}:
+        return True
+    if norm_headers.get("x-auto-response-suppress") or norm_headers.get("x-autoreply"):
+        return True
+    if _AUTO_SUBJECT_PATTERN.search(subject or ""):
+        return True
+    if body_text and re.search(r"\b(?:i am out of the office|automated response|do not reply to this email)\b", body_text, re.I):
+        return True
+    return False
+
+
+def _allowed_senders_set() -> set[str]:
+    raw = settings.AUTO_SEND_ALLOWED_SENDERS or ""
+    return {item.strip().casefold() for item in raw.split(",") if item.strip()}
 SUPPORTED_AUTO_EQUIPMENT = {
     "DRY_VAN", "REEFER", "FLATBED", "STEP_DECK", "CONESTOGA",
     "POWER_ONLY", "BOX_TRUCK", "SPRINTER_VAN", "HOTSHOT",
@@ -135,6 +187,19 @@ def _auto_send_missing(
     missing.extend((result.get("data_quality") or {}).get("missing_inputs") or [])
     if result.get("status") == "INCOMPLETE":
         missing.append("complete_verified_lane_pricing")
+    if rfq.source_type == "SIMULATOR":
+        missing.append("simulator_rfq_not_auto_sent")
+    source_email = getattr(rfq, "source_email", None)
+    if is_automated_email(
+        rfq.customer_email,
+        subject=source_email.subject if source_email else None,
+        headers=source_email.raw_headers if source_email else None,
+        body_text=source_email.body_text if source_email else None,
+    ):
+        missing.append("automated_or_self_sender")
+    allowed = _allowed_senders_set()
+    if allowed and (rfq.customer_email or "").strip().casefold() not in allowed:
+        missing.append("sender_not_in_allowlist")
     if (result.get("pricing") or {}).get("recommended_quote") is None:
         missing.append("recommended_quote")
     else:
@@ -145,15 +210,16 @@ def _auto_send_missing(
             gross_margin_pct = float(((rec - cost) / rec) * Decimal("100"))
             if gross_margin_pct < threshold:
                 missing.append("minimum_margin_not_met")
+        max_amount = float(settings.AUTO_SEND_MAX_AMOUNT or 0.0)
+        if max_amount > 0 and rec >= Decimal(str(max_amount)):
+            missing.append("amount_exceeds_auto_send_max")
     if duplicate_of_rfq_id:
         missing.append("duplicate_rfq_detected")
     if not allow_auto_send:
         missing.append("mail_folder_requires_broker_review")
     if not settings.AUTO_SEND_COMPLETE_RFQ_QUOTES:
         missing.append("automatic_sending_disabled")
-    # Approval is a separate, authenticated broker action. This gate is never
-    # removed by an environment flag or by complete extraction/pricing data.
-    missing.append("human_approval_required")
+        missing.append("human_approval_required")
     return list(dict.fromkeys(missing))
 
 
@@ -300,23 +366,44 @@ def create_inbox_quotation(
         "delivery_time_window", "equipment_type", "item_transport", "commodity", "weight_lbs", "weight",
         "pallet_count", "dimensions", "special_requirements", "missing_fields", "evidence_map",
     )
+    eligible_for_auto = bool(settings.AUTO_SEND_COMPLETE_RFQ_QUOTES and not mandatory_missing)
+    recommended_decimal = (
+        Decimal(str(pricing["recommended_quote"])) if pricing.get("recommended_quote") is not None else None
+    )
+    carrier_cost_decimal = (
+        Decimal(str(carrier_cost)) if carrier_cost is not None else None
+    )
+    now_utc = datetime.now(timezone.utc)
     quote = QuotationCalculation(
         rfq_id=rfq.id,
         calculation_version=FreightQuotationEngine.VERSION,
-        status="PENDING_REVIEW",
+        status="APPROVED" if eligible_for_auto else "PENDING_REVIEW",
         input_snapshot={key: getattr(rfq, key, None) for key in snapshot_fields},
         result=result,
-        recommended_amount=Decimal(str(pricing["recommended_quote"])) if pricing.get("recommended_quote") is not None else None,
-        carrier_cost_amount=Decimal(str(carrier_cost)) if carrier_cost is not None else None,
+        recommended_amount=recommended_decimal,
+        approved_amount=recommended_decimal if eligible_for_auto else None,
+        carrier_cost_amount=carrier_cost_decimal,
         currency="USD",
-        automatic_send=False,
-        calculated_at=datetime.now(timezone.utc),
+        automatic_send=eligible_for_auto,
+        approved_at=now_utc if eligible_for_auto else None,
+        calculated_at=now_utc,
     )
+    if eligible_for_auto and recommended_decimal is not None:
+        quote.approval_hash = quote_approval_hash(rfq, recommended_decimal, carrier_cost_decimal)
     db.add(quote)
     db.flush()
     rfq.quote_breakdown = result
+    if eligible_for_auto:
+        rfq.status = "APPROVED"
+        _audit(db, quote, "AUTO_APPROVED", {
+            "amount": str(quote.approved_amount),
+            "approval_hash": quote.approval_hash,
+        })
+        db.flush()
+        return quote, True
     rfq.status = "PENDING_REVIEW"
     _audit(db, quote, "CALCULATED_REVIEW_REQUIRED", {"mandatory_missing_fields": mandatory_missing})
+    db.flush()
     return quote, False
 
 
@@ -324,15 +411,24 @@ def deliver_approved_quotation(
     db: Session,
     quote: QuotationCalculation,
     rfq: RFQRecord,
-    sender=send_email,
+    sender=None,
     *,
     allow_simulator_test: bool = False,
     simulator_test_recipient: str | None = None,
 ) -> dict:
     """Send approved customer total and PDF; persist status only after SMTP succeeds."""
+    sender = sender or send_email
+    locked = (
+        db.query(QuotationCalculation).filter_by(id=quote.id).with_for_update().first()
+        if quote.id else None
+    )
+    if locked is not None:
+        quote = locked
+    if quote.status == "SENT":
+        return {"sent": True, "already_sent": True, "quotation_id": quote.id, "rfq_id": rfq.id, "recipient": rfq.customer_email}
     if quote.status != "APPROVED" or quote.approved_amount is None:
         raise MailSendError("Quotation is not approved for delivery")
-    if quote.automatic_send:
+    if quote.automatic_send and not settings.AUTO_SEND_COMPLETE_RFQ_QUOTES:
         raise MailSendError("Automatic quote delivery is disabled; approve the quote through broker review first")
     if quote_expired(quote):
         raise MailSendError("Quotation has expired; recalculate it and obtain broker approval again")
@@ -446,8 +542,73 @@ def classify_customer_response(subject: str | None, body: str | None) -> tuple[s
     return "REPLY_RECEIVED", ""
 
 
+def send_missing_details_reply(
+    db: Session,
+    rfq: RFQRecord,
+    quote: QuotationCalculation,
+    missing_fields: list[str],
+    sender=None,
+) -> dict:
+    """Send ONE short follow-up email listing missing shipment details, with no price."""
+    sender = sender or send_email
+    workflow = dict((quote.result or {}).get("automatic_workflow") or {})
+    if workflow.get("missing_details_reply_sent"):
+        return {"sent": False, "already_sent": True, "quotation_id": quote.id, "rfq_id": rfq.id}
+    if not settings.AUTO_SEND_COMPLETE_RFQ_QUOTES:
+        return {"sent": False, "reason": "auto_send_disabled"}
+    if rfq.source_type == "SIMULATOR":
+        return {"sent": False, "reason": "simulator_rfq"}
+    source = rfq.source_email
+    if is_automated_email(
+        rfq.customer_email,
+        subject=source.subject if source else None,
+        headers=source.raw_headers if source else None,
+        body_text=source.body_text if source else None,
+    ):
+        return {"sent": False, "reason": "automated_or_self_sender"}
+    if not rfq.customer_email or not VALID_EMAIL.fullmatch(rfq.customer_email.strip()):
+        return {"sent": False, "reason": "invalid_customer_email"}
+
+    human_items = [
+        _HUMAN_FIELD_LABELS.get(field, field.replace("_", " "))
+        for field in missing_fields
+        if field in _HUMAN_FIELD_LABELS
+    ]
+    if not human_items:
+        return {"sent": False, "reason": "no_missing_shipment_details"}
+
+    subject_base = (source.subject if source and source.subject else "Your freight quote request").strip()
+    subject = subject_base if subject_base.lower().startswith("re:") else f"Re: {subject_base}"
+    bullet_lines = "\n".join(f"- {item}" for item in human_items)
+    body = (
+        f"Hello {rfq.customer_name or 'there'},\n\n"
+        "Thank you for your quote request. To prepare your freight quote, please reply with:\n"
+        f"{bullet_lines}\n\n"
+        f"Best regards,\n{settings.BROKER_EMAIL_SIGNATURE}"
+    )
+    msg_id = quote.outbound_message_id or make_msgid()
+    receipt = sender(
+        [rfq.customer_email],
+        subject,
+        body,
+        in_reply_to=source.message_id if source else None,
+        message_id=msg_id,
+    ) or {}
+
+    quote.outbound_message_id = receipt.get("message_id") or msg_id
+    result_copy = dict(quote.result or {})
+    workflow["missing_details_reply_sent"] = True
+    workflow["missing_details_sent_at"] = datetime.now(timezone.utc).isoformat()
+    result_copy["automatic_workflow"] = workflow
+    quote.result = result_copy
+    rfq.quote_breakdown = result_copy
+    _audit(db, quote, "MISSING_DETAILS_SENT", {"recipient": rfq.customer_email, "fields": human_items})
+    db.commit()
+    return {"sent": True, "quotation_id": quote.id, "rfq_id": rfq.id, "recipient": rfq.customer_email}
+
+
 def record_quote_thread_reply(db: Session, account: str, folder: str, uid: str, parsed_fields: dict, is_read: bool) -> dict | None:
-    """Store and associate a reply only when sender and email thread match a sent quote."""
+    """Store and associate a reply to a sent quote OR a missing-details request (updating & rechecking the same RFQ)."""
     headers = parsed_fields.get("raw_headers") or {}
     headers = {str(key).casefold(): str(value) for key, value in headers.items()}
     thread_ids = _message_ids(headers.get("in-reply-to")) | _message_ids(headers.get("references"))
@@ -456,6 +617,65 @@ def record_quote_thread_reply(db: Session, account: str, folder: str, uid: str, 
     sender = (parsed_fields.get("sender_email") or "").strip().casefold()
     if not sender:
         return None
+
+    # 1. Check follow-up reply to a PENDING_REVIEW quote awaiting missing details
+    pending_quote = (
+        db.query(QuotationCalculation)
+        .join(RFQRecord, RFQRecord.id == QuotationCalculation.rfq_id)
+        .filter(
+            QuotationCalculation.status == "PENDING_REVIEW",
+            func.lower(func.trim(RFQRecord.customer_email)) == sender,
+            func.lower(QuotationCalculation.outbound_message_id).in_(thread_ids),
+        )
+        .order_by(QuotationCalculation.created_at.desc())
+        .first()
+    )
+    if pending_quote is not None and ((pending_quote.result or {}).get("automatic_workflow") or {}).get("missing_details_reply_sent"):
+        rfq = pending_quote.rfq
+        clean_reply = _reply_text(parsed_fields.get("body_text"))
+        parsed_new = extract_rfq_with_local_nlp({
+            "full_text": f"{parsed_fields.get('subject') or ''}\n{clean_reply}",
+            "body": clean_reply,
+            "subject": parsed_fields.get("subject") or "",
+            "sender_email": sender,
+            "sender_name": parsed_fields.get("sender_name"),
+        })
+        for field in (
+            "origin_city", "origin_state", "origin_zip", "origin_raw",
+            "destination_city", "destination_state", "destination_zip", "destination_raw",
+            "pickup_date", "delivery_date", "equipment_type", "commodity",
+            "weight_lbs", "customer_phone",
+        ):
+            new_val = parsed_new.get(field)
+            if not getattr(rfq, field, None) and new_val not in (None, ""):
+                setattr(rfq, field, new_val)
+                if field == "weight_lbs":
+                    rfq.weight = new_val
+                if field == "commodity":
+                    rfq.item_transport = new_val
+                if field == "customer_phone":
+                    rfq.phone_number = new_val
+        rfq.missing_fields = missing_approval_fields(rfq)
+        db.flush()
+        record = EmailRecord(
+            account_email=account,
+            uid=str(uid),
+            folder=folder,
+            is_read=1 if is_read else 0,
+            attachment_count=0,
+            **{key: value for key, value in parsed_fields.items() if key != "attachments"},
+        )
+        db.add(record)
+        db.flush()
+        new_quote, auto_send = create_inbox_quotation(db, rfq, allow_auto_send=True)
+        return {
+            "quotation_id": new_quote.id,
+            "rfq_id": rfq.id,
+            "email_id": record.id,
+            "is_rfq_followup": True,
+            "auto_send": auto_send,
+            "customer_response_status": "NOT_SENT",
+        }
 
     outbound_quotes = (
         db.query(QuotationCalculation)

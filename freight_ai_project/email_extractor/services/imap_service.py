@@ -130,13 +130,33 @@ def sync_mailbox(db, limit=None, folder=None):
                     db.commit()
                     count += 1
                     last_uid = uid
+                    sent_followup = False
+                    if quote_reply.get("is_rfq_followup") and quote_reply.get("auto_send"):
+                        from app.models.quotation import QuotationCalculation
+                        from app.services.quotation_automation import deliver_approved_quotation
+                        from email_extractor.services.smtp_service import MailSendError
+                        fq = db.get(QuotationCalculation, quote_reply["quotation_id"])
+                        fr = db.get(RFQRecord, quote_reply["rfq_id"])
+                        if fq and fr:
+                            if settings.EMAIL_CELERY_ENABLED:
+                                from email_queue.tasks import deliver_quotation
+                                deliver_quotation.delay(fq.id, fr.id)
+                            else:
+                                for attempt in range(max(1, settings.AUTO_SEND_MAX_SMTP_RETRIES)):
+                                    try:
+                                        res = deliver_approved_quotation(db, fq, fr)
+                                        sent_followup = bool(res.get("sent"))
+                                        break
+                                    except MailSendError as exc:
+                                        logger.error("Follow-up quote send attempt %s failed for RFQ %s: %s", attempt + 1, fr.id, exc)
                     synced_messages.append({
                         "uid": str(uid),
                         "email_id": quote_reply["email_id"],
                         "rfq_id": quote_reply["rfq_id"],
                         "quotation_id": quote_reply["quotation_id"],
-                        "is_rfq": False,
+                        "is_rfq": bool(quote_reply.get("is_rfq_followup")),
                         "is_quote_reply": True,
+                        "sent": sent_followup,
                         "customer_response_status": quote_reply["customer_response_status"],
                     })
                     continue
@@ -241,12 +261,23 @@ def sync_mailbox(db, limit=None, folder=None):
                 )
                 db.add(rfq_record)
                 db.flush()
-                from app.services.quotation_automation import create_inbox_quotation, deliver_approved_quotation
+                from app.services.quotation_automation import (
+                    create_inbox_quotation,
+                    deliver_approved_quotation,
+                    is_automated_email,
+                    send_missing_details_reply,
+                )
                 from email_extractor.services.smtp_service import MailSendError
                 is_spam_folder = any(word in folder.casefold() for word in ("spam", "junk", "trash"))
+                is_auto_sender = is_automated_email(
+                    parsed_fields.get("sender_email"),
+                    subject=parsed_fields.get("subject"),
+                    headers=parsed_fields.get("raw_headers"),
+                    body_text=parsed_fields.get("body_text"),
+                )
                 quotation, auto_send = create_inbox_quotation(
                     db, rfq_record,
-                    allow_auto_send=not is_spam_folder,
+                    allow_auto_send=(not is_spam_folder and not is_auto_sender),
                 )
                 # UID advancement and the email record commit atomically per message.
                 if state is None:
@@ -259,12 +290,30 @@ def sync_mailbox(db, limit=None, folder=None):
                 last_uid = uid
                 quote_delivery = None
                 if auto_send:
+                    if settings.EMAIL_CELERY_ENABLED:
+                        from email_queue.tasks import deliver_quotation
+                        deliver_quotation.delay(quotation.id, rfq_record.id)
+                    else:
+                        for attempt in range(max(1, settings.AUTO_SEND_MAX_SMTP_RETRIES)):
+                            try:
+                                quote_delivery = deliver_approved_quotation(db, quotation, rfq_record)
+                                break
+                            except MailSendError as exc:
+                                logger.error(
+                                    "Automatic quotation delivery attempt %s/%s failed for RFQ %s: %s",
+                                    attempt + 1, settings.AUTO_SEND_MAX_SMTP_RETRIES, rfq_record.id, exc,
+                                )
+                elif (
+                    settings.AUTO_SEND_COMPLETE_RFQ_QUOTES
+                    and not is_spam_folder
+                    and not is_auto_sender
+                    and not ((quotation.result or {}).get("automatic_workflow") or {}).get("duplicate_of_rfq_id")
+                ):
+                    missing_fields = ((quotation.result or {}).get("automatic_workflow") or {}).get("mandatory_missing_fields") or []
                     try:
-                        quote_delivery = deliver_approved_quotation(db, quotation, rfq_record)
+                        send_missing_details_reply(db, rfq_record, quotation, missing_fields)
                     except MailSendError as exc:
-                        # Keep the approved quote visible in the UI with delivery_error;
-                        # automatic sync will not falsely report it as sent.
-                        logger.error("Automatic quotation delivery failed for RFQ %s: %s", rfq_record.id, exc)
+                        logger.error("Missing-details reply failed for RFQ %s: %s", rfq_record.id, exc)
                 synced_messages.append({
                     "uid": str(uid), "email_id": record.id,
                     "rfq_id": rfq_record.id if rfq_record else None,
